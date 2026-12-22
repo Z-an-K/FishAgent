@@ -44,6 +44,7 @@
     "test:xianyu-slider": "node --import tsx --test scripts/xianyu-browser-identity.test.ts scripts/xianyu-slider-ydisks.test.ts scripts/xianyu-slider-solver.test.ts scripts/xianyu-verification-url.test.ts",
     "test:xianyu-item-detail": "node --import tsx --test scripts/xianyu-item-detail-mapper.test.ts scripts/xianyu-item-detail-service.test.ts scripts/object-storage.test.ts scripts/xianyu-mtop-cookie-fallback.test.ts",
     "test:product-sync": "node --import tsx --test scripts/product-sync-automation.test.ts",
+    "test:sourcing": "node --import tsx --test scripts/sourcing.test.ts",
     "test:product-sync:postgres": "npm run build && node scripts/product-sync-automation-postgres-smoke.mjs",
     "test:xianyu-image-upload": "npm run build && node scripts/xianyu-image-upload-smoke.mjs && node --import tsx --test scripts/xianyu-im-credential.test.ts",
     "test:product-publish": "node --import tsx --test scripts/product-publish.test.ts",

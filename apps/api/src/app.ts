@@ -76,6 +76,7 @@ import {OfficialPasswordDeviceFactory} from './password-device-sdk.js';
 import { AccountProxyService } from './account-proxy-service.js';
 import { AccountProxyError, type AccountProxyInput } from './account-proxy-policy.js';
 import { HttpTailscaleGatewayClient, type TailscaleGatewayClient } from './tailscale-gateway-client.js';
+import { SourcingService } from './sourcing.js';
 
 export interface AppRuntime {
   config: AppConfig;
@@ -114,6 +115,7 @@ export interface AppRuntime {
   workspaceRuntime: WorkspaceRuntime;
   qrLogin: XianyuQrLoginAdapter;
   xianyu: XianyuMtopClient;
+  sourcing: SourcingService;
   xianyuItemDetail: XianyuItemDetailService;
   objectStorage: ObjectStorage;
   xianyuIm: XianyuImService;
@@ -555,6 +557,11 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
     return auditId;
   });
+  const sourcing = new SourcingService(config.sourcing ?? {
+    xianyu: { command: undefined, args: [], timeoutMs: 30_000 },
+    supplier1688: { command: undefined, args: [], timeoutMs: 30_000 },
+    supplierPdd: { command: undefined, args: [], timeoutMs: 30_000 },
+  });
   const orders = new OrderService(store, xianyu, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
@@ -684,7 +691,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
 
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, accounts, accountProxy, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
+    config, store, auth, invites, accounts, accountProxy, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, sourcing, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -999,6 +1006,13 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     setCookie(response, 'session_id', '', { httpOnly: true, secure: config.cookieSecure, maxAge: 0 });
     setCookie(response, 'csrf_token', '', { secure: config.cookieSecure, maxAge: 0 });
     return { statusCode: 200, body: success(ctx, { loggedOut: true }).body };
+  }
+  if (ctx.path === '/api/v1/sourcing/preview' && ctx.method === 'GET') {
+    const keyword = optionalString(ctx.query.keyword);
+    if (!keyword) throw new ServiceError(422, 'VALIDATION_FAILED', 'keyword is required');
+    const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 50)) throw new ServiceError(422, 'VALIDATION_FAILED', 'limit must be an integer between 1 and 50');
+    return { statusCode: 200, body: success(ctx, await runtime.sourcing.preview({ keyword, limit })).body };
   }
 
   if (ctx.path === '/api/v1/workspace/skills' && ctx.method === 'GET') {
