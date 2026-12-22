@@ -225,6 +225,80 @@ export interface ProductUpsertResult {
   product: ProductRecord;
 }
 
+export type SourcingCandidateWorkflowStatus = 'discovered' | 'rejected' | 'draft_created' | 'publishing' | 'publish_unknown' | 'published';
+
+export interface SourcingDemandSnapshot {
+  provider: 'xianyu';
+  itemId: string;
+  title: string;
+  description?: string;
+  priceMinor?: number;
+  wantCount?: number;
+  browseCount?: number;
+  collectCount?: number;
+  soldCount?: number;
+  url?: string;
+  observedAt: string;
+  source: string;
+  sourcePayloadDigest: string;
+  evidenceDigest: string;
+}
+
+export interface SourcingSupplierOfferSnapshot {
+  provider: 'pdd' | '1688';
+  externalId: string;
+  title: string;
+  priceMinor?: number;
+  shippingMinor?: number;
+  moq?: number;
+  stock?: number;
+  url?: string;
+  observedAt: string;
+  source: string;
+  sourcePayloadDigest: string;
+  evidenceDigest: string;
+}
+
+export interface SourcingCandidateSnapshot {
+  demand: SourcingDemandSnapshot;
+  offer: SourcingSupplierOfferSnapshot;
+  matchScore: number;
+  demandSignalScore?: number;
+  selectionReasons?: string[];
+  estimatedProfitMinor?: number;
+  estimatedMargin?: number;
+  riskFlags: string[];
+}
+
+export interface SourcingCandidateRecord extends SourcingCandidateSnapshot {
+  id: string;
+  adminId: string;
+  accountId: string;
+  keyword: string;
+  sourceIdentity: string;
+  workflowStatus: SourcingCandidateWorkflowStatus;
+  version: number;
+  activePublishRequestId?: string;
+  activePublishLeaseExpiresAt?: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  reviewedAt?: string;
+  draftProductId?: string;
+  publishedProductId?: string;
+  publishedItemId?: string;
+  lastPublishFailureCode?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SourcingCandidateListResult {
+  items: SourcingCandidateRecord[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
 export interface ProductListQuery {
   keyword?: string;
   accountId?: string;
@@ -1594,6 +1668,16 @@ export interface Store {
   getExecutionOutboxById(scope: string, id: string): Promise<AutoReplyOutboxRecord | undefined>;
   requeueExecutionOutbox(input: { scope: string; id: string; availableAt?: string }): Promise<AutoReplyOutboxRecord | undefined>;
   listProducts(adminId: string, query: ProductListQuery): Promise<ProductListResult>;
+  upsertSourcingCandidates(input: { adminId: string; accountId: string; keyword: string; candidates: Array<SourcingCandidateSnapshot & { sourceIdentity: string }> }): Promise<SourcingCandidateRecord[]>;
+  listSourcingCandidates(adminId: string, query: { accountId: string; workflowStatus?: SourcingCandidateWorkflowStatus; page?: number; pageSize?: number }): Promise<SourcingCandidateListResult>;
+  getSourcingCandidate(adminId: string, candidateId: string): Promise<SourcingCandidateRecord | undefined>;
+  rejectSourcingCandidate(input: { adminId: string; candidateId: string; expectedVersion: number }): Promise<SourcingCandidateRecord | undefined>;
+  createProductDraftFromSourcingCandidate(input: { adminId: string; candidateId: string; expectedVersion: number }): Promise<{ candidate: SourcingCandidateRecord; product: ProductRecord } | undefined>;
+  claimSourcingCandidatePublish(input: { adminId: string; candidateId: string; draftProductId: string; expectedCandidateVersion: number; expectedProductVersion: number; requestId: string }): Promise<SourcingCandidateRecord | undefined>;
+  renewSourcingCandidatePublishLease(input: { adminId: string; candidateId: string; requestId: string }): Promise<boolean>;
+  finishSourcingCandidatePublish(input: { adminId: string; candidateId: string; requestId: string; outcome: 'retryable_failure' | 'unknown'; failureCode: string }): Promise<SourcingCandidateRecord | undefined>;
+  reconcileSourcingCandidatePublish(input: { adminId: string; candidateId: string; expectedVersion: number; outcome: 'confirmed_published' | 'confirmed_not_published'; itemId?: string }): Promise<{ candidate: SourcingCandidateRecord; product: ProductRecord } | undefined>;
+  completeSourcingCandidatePublish(input: { adminId: string; candidateId: string; draftProductId: string; requestId: string; expectedProductVersion: number; itemId: string; title: string; description: string; categoryCode: string; priceMinor: number; attributes: Record<string, unknown> }): Promise<{ candidate: SourcingCandidateRecord; product: ProductRecord } | undefined>;
   getAutoReplyProduct(adminId: string, query: AutoReplyProductLookup): Promise<AutoReplyProductContext | undefined>;
   findProductAutoReplyEnabled(adminId: string, accountId: string, itemRef: string): Promise<ProductAutoReplyGate>;
   listAutoReplyProducts(adminId: string, query: AutoReplyProductListQuery): Promise<AutoReplyProductListResult>;

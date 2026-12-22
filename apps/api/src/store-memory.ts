@@ -15,6 +15,7 @@ import { decodeConversationCursor, encodeConversationCursor, isAfterConversation
 import { decodeMessageHistoryCursor } from './message-history-cursor.js';
 import type { AgentSessionRecord, RunEventRecord, RunRecord, RunStatus, StepRecord, StepStatus, WorkspaceConfirmationRecord, WorkspaceMessageRecord, WorkspaceMessageType } from './domain.js';
 import type { PaymentEventJob } from './domain.js';
+import type { SourcingCandidateListResult, SourcingCandidateRecord, SourcingCandidateSnapshot, SourcingCandidateWorkflowStatus } from './domain.js';
 import { cloneCouponReservation, normalizeCouponReservationInput, normalizeLeaseSeconds, reservationFingerprint } from './coupon-reservation.js';
 import { validatePersistedAutoReplyRepairPolicyBundle } from './auto-reply-repair-config.js';
 import { readAutoReplyProductDescription, readAutoReplyProductMetrics } from './auto-reply-product-metrics.js';
@@ -42,6 +43,16 @@ function productImageUrl(product: ProductRecord | undefined): string | undefined
 function externalProductRefs(item: XianyuProductItem): string[] {
   return [...new Set([item.externalProductRef, ...(item.externalProductRefs ?? [])].map((value) => String(value ?? '').trim()).filter(Boolean))];
 }
+
+function compareSourcingCandidates(left: SourcingCandidateRecord, right: SourcingCandidateRecord): number {
+  return (right.demandSignalScore ?? 0) - (left.demandSignalScore ?? 0)
+    || right.matchScore - left.matchScore
+    || (right.estimatedProfitMinor ?? Number.NEGATIVE_INFINITY) - (left.estimatedProfitMinor ?? Number.NEGATIVE_INFINITY)
+    || right.lastSeenAt.localeCompare(left.lastSeenAt)
+    || left.id.localeCompare(right.id);
+}
+
+const SOURCING_PUBLISH_LEASE_MS = 5 * 60 * 1_000;
 
 function toAutoReplyProductContext(product: ProductRecord): AutoReplyProductContext {
   return {
@@ -129,6 +140,7 @@ export class MemoryStore implements Store {
   private readonly autoReplyAgentConfigs = new Map<string, AutoReplyAgentConfigRecord>();
   private readonly autoReplyRepairPolicies = new Map<string, Map<string, MemoryRepairPolicyRecord>>();
   private readonly products = new Map<string, ProductRecord>();
+  private readonly sourcingCandidates = new Map<string, SourcingCandidateRecord>();
   private readonly productAutomations = new Map<string, ProductAutomationConfigRecord>();
   private readonly orders = new Map<string, OrderRecord>();
   private readonly paymentEvents = new Map<string, PaymentEventJob & { leaseUntil?: string }>();
@@ -459,6 +471,126 @@ export class MemoryStore implements Store {
     const items = filtered.slice(start, start + pageSize).map((product) => this.productSummary(product));
     return { items, page, pageSize, total: filtered.length, totalPages: Math.max(1, Math.ceil(filtered.length / pageSize)) };
   }
+
+  async upsertSourcingCandidates(input: { adminId: string; accountId: string; keyword: string; candidates: Array<SourcingCandidateSnapshot & { sourceIdentity: string }> }): Promise<SourcingCandidateRecord[]> {
+    if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+    const now = new Date().toISOString();
+    const saved: SourcingCandidateRecord[] = [];
+    for (const observation of input.candidates) {
+      const current = [...this.sourcingCandidates.values()].find((candidate) => candidate.adminId === input.adminId && candidate.accountId === input.accountId && candidate.sourceIdentity === observation.sourceIdentity);
+      if (current) {
+        current.lastSeenAt = now;
+        if (current.workflowStatus === 'discovered' || current.workflowStatus === 'draft_created') {
+          Object.assign(current, { keyword: input.keyword, demand: structuredClone(observation.demand), offer: structuredClone(observation.offer), matchScore: observation.matchScore, demandSignalScore: observation.demandSignalScore, selectionReasons: [...(observation.selectionReasons ?? [])], estimatedProfitMinor: observation.estimatedProfitMinor, estimatedMargin: observation.estimatedMargin, riskFlags: [...observation.riskFlags], version: current.version + 1, updatedAt: now });
+        }
+        saved.push(structuredClone(current));
+        continue;
+      }
+      const candidate: SourcingCandidateRecord = { id: createId(), adminId: input.adminId, accountId: input.accountId, keyword: input.keyword, sourceIdentity: observation.sourceIdentity, demand: structuredClone(observation.demand), offer: structuredClone(observation.offer), matchScore: observation.matchScore, demandSignalScore: observation.demandSignalScore, selectionReasons: [...(observation.selectionReasons ?? [])], estimatedProfitMinor: observation.estimatedProfitMinor, estimatedMargin: observation.estimatedMargin, riskFlags: [...observation.riskFlags], workflowStatus: 'discovered', version: 1, firstSeenAt: now, lastSeenAt: now, createdAt: now, updatedAt: now };
+      this.sourcingCandidates.set(candidate.id, candidate);
+      saved.push(structuredClone(candidate));
+    }
+    return saved.sort(compareSourcingCandidates);
+  }
+
+  async listSourcingCandidates(adminId: string, query: { accountId: string; workflowStatus?: SourcingCandidateWorkflowStatus; page?: number; pageSize?: number }): Promise<SourcingCandidateListResult> {
+    if (!(await this.hasAccountScope(adminId, query.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+    const filtered = [...this.sourcingCandidates.values()].filter((candidate) => candidate.adminId === adminId && candidate.accountId === query.accountId && (!query.workflowStatus || candidate.workflowStatus === query.workflowStatus)).sort(compareSourcingCandidates);
+    const page = query.page ?? 1; const pageSize = query.pageSize ?? 25; const start = (page - 1) * pageSize;
+    return { items: filtered.slice(start, start + pageSize).map((candidate) => structuredClone(candidate)), page, pageSize, total: filtered.length, totalPages: Math.max(1, Math.ceil(filtered.length / pageSize)) };
+  }
+
+  async getSourcingCandidate(adminId: string, candidateId: string): Promise<SourcingCandidateRecord | undefined> {
+    const candidate = this.sourcingCandidates.get(candidateId);
+    if (!candidate || candidate.adminId !== adminId || !(await this.hasAccountScope(adminId, candidate.accountId))) return undefined;
+    return structuredClone(candidate);
+  }
+
+  async rejectSourcingCandidate(input: { adminId: string; candidateId: string; expectedVersion: number }): Promise<SourcingCandidateRecord | undefined> {
+    const candidate = await this.getSourcingCandidate(input.adminId, input.candidateId);
+    if (!candidate) return undefined;
+    const stored = this.sourcingCandidates.get(input.candidateId)!;
+    if (stored.version !== input.expectedVersion) throw new Error('SOURCING_CANDIDATE_VERSION_CONFLICT');
+    if (stored.workflowStatus !== 'discovered') throw new Error('SOURCING_CANDIDATE_TRANSITION_INVALID');
+    stored.workflowStatus = 'rejected'; stored.reviewedAt = new Date().toISOString(); stored.version += 1; stored.updatedAt = stored.reviewedAt;
+    return structuredClone(stored);
+  }
+
+  async createProductDraftFromSourcingCandidate(input: { adminId: string; candidateId: string; expectedVersion: number }): Promise<{ candidate: SourcingCandidateRecord; product: ProductRecord } | undefined> {
+    const candidate = await this.getSourcingCandidate(input.adminId, input.candidateId);
+    if (!candidate) return undefined;
+    const stored = this.sourcingCandidates.get(input.candidateId)!;
+    if (stored.workflowStatus === 'draft_created' && stored.draftProductId) { const existing = await this.getProduct(input.adminId, stored.draftProductId); if (existing) return { candidate, product: existing }; }
+    if (stored.version !== input.expectedVersion) throw new Error('SOURCING_CANDIDATE_VERSION_CONFLICT');
+    if (stored.workflowStatus !== 'discovered') throw new Error('SOURCING_CANDIDATE_TRANSITION_INVALID');
+    const now = new Date().toISOString();
+    if (stored.estimatedProfitMinor === undefined || stored.estimatedProfitMinor <= 0) throw new Error('SOURCING_CANDIDATE_PROFIT_GATE_FAILED');
+    const product: ProductRecord = { id: createId(), accountId: stored.accountId, title: stored.demand.title, attributes: { sourcing: { candidateId: stored.id, keyword: stored.keyword, sourceIdentity: stored.sourceIdentity, demand: stored.demand, offer: stored.offer, matchScore: stored.matchScore, demandSignalScore: stored.demandSignalScore, selectionReasons: stored.selectionReasons, estimatedProfitMinor: stored.estimatedProfitMinor, estimatedMargin: stored.estimatedMargin, riskFlags: stored.riskFlags } }, configVersion: 1, priceMinor: stored.demand.priceMinor, status: 'draft', source: 'local', autoReplyEnabled: false, createdAt: now, updatedAt: now, skuCount: 0, assetCount: 0, skus: [], assets: [] };
+    this.products.set(product.id, product); stored.workflowStatus = 'draft_created'; stored.draftProductId = product.id; stored.reviewedAt = now; stored.version += 1; stored.updatedAt = now;
+    return { candidate: structuredClone(stored), product: this.productDetail(product) };
+  }
+
+  async claimSourcingCandidatePublish(input: { adminId: string; candidateId: string; draftProductId: string; expectedCandidateVersion: number; expectedProductVersion: number; requestId: string }): Promise<SourcingCandidateRecord | undefined> {
+    const candidate = await this.getSourcingCandidate(input.adminId, input.candidateId); const product = await this.getProduct(input.adminId, input.draftProductId);
+    if (!candidate || !product || candidate.draftProductId !== input.draftProductId || product.accountId !== candidate.accountId) return undefined;
+    const stored = this.sourcingCandidates.get(input.candidateId)!; const storedProduct = this.products.get(input.draftProductId)!;
+    if (stored.version !== input.expectedCandidateVersion) throw new Error('SOURCING_CANDIDATE_VERSION_CONFLICT');
+    if (storedProduct.configVersion !== input.expectedProductVersion) throw new Error('PRODUCT_VERSION_CONFLICT');
+    if (stored.workflowStatus !== 'draft_created' || storedProduct.status !== 'draft') throw new Error('SOURCING_CANDIDATE_TRANSITION_INVALID');
+    storedProduct.status = 'publishing'; storedProduct.configVersion += 1; storedProduct.updatedAt = new Date().toISOString();
+    stored.workflowStatus = 'publishing'; stored.activePublishRequestId = input.requestId; stored.activePublishLeaseExpiresAt = new Date(Date.now() + SOURCING_PUBLISH_LEASE_MS).toISOString(); stored.version += 1; stored.updatedAt = storedProduct.updatedAt; return structuredClone(stored);
+  }
+
+  async renewSourcingCandidatePublishLease(input: { adminId: string; candidateId: string; requestId: string }): Promise<boolean> {
+    const candidate = await this.getSourcingCandidate(input.adminId, input.candidateId);
+    if (!candidate || candidate.workflowStatus !== 'publishing' || candidate.activePublishRequestId !== input.requestId) return false;
+    const stored = this.sourcingCandidates.get(input.candidateId)!;
+    stored.activePublishLeaseExpiresAt = new Date(Date.now() + SOURCING_PUBLISH_LEASE_MS).toISOString();
+    stored.updatedAt = new Date().toISOString();
+    return true;
+  }
+
+  async finishSourcingCandidatePublish(input: { adminId: string; candidateId: string; requestId: string; outcome: 'retryable_failure' | 'unknown'; failureCode: string }): Promise<SourcingCandidateRecord | undefined> {
+    const candidate = await this.getSourcingCandidate(input.adminId, input.candidateId); if (!candidate) return undefined;
+    const stored = this.sourcingCandidates.get(input.candidateId)!; if (stored.workflowStatus !== 'publishing' || stored.activePublishRequestId !== input.requestId) return undefined;
+    stored.workflowStatus = input.outcome === 'unknown' ? 'publish_unknown' : 'draft_created'; stored.lastPublishFailureCode = input.failureCode; delete stored.activePublishRequestId; delete stored.activePublishLeaseExpiresAt;
+    if (input.outcome === 'retryable_failure' && stored.draftProductId) { const product = this.products.get(stored.draftProductId); if (product?.status === 'publishing') { product.status = 'draft'; product.configVersion += 1; product.updatedAt = new Date().toISOString(); } }
+    stored.version += 1; stored.updatedAt = new Date().toISOString(); return structuredClone(stored);
+  }
+
+  async reconcileSourcingCandidatePublish(input: { adminId: string; candidateId: string; expectedVersion: number; outcome: 'confirmed_published' | 'confirmed_not_published'; itemId?: string }): Promise<{ candidate: SourcingCandidateRecord; product: ProductRecord } | undefined> {
+    const current = await this.getSourcingCandidate(input.adminId, input.candidateId);
+    if (!current || !current.draftProductId) return undefined;
+    const candidate = this.sourcingCandidates.get(input.candidateId)!;
+    const product = this.products.get(current.draftProductId);
+    if (!product) return undefined;
+    if (candidate.version !== input.expectedVersion) throw new Error('SOURCING_CANDIDATE_VERSION_CONFLICT');
+    const leaseExpired = candidate.activePublishLeaseExpiresAt === undefined || Date.parse(candidate.activePublishLeaseExpiresAt) <= Date.now();
+    if ((candidate.workflowStatus !== 'publish_unknown' && !(candidate.workflowStatus === 'publishing' && leaseExpired)) || product.status !== 'publishing') throw new Error('SOURCING_CANDIDATE_TRANSITION_INVALID');
+    if (input.outcome === 'confirmed_published') {
+      const itemId = input.itemId?.trim();
+      if (!itemId) throw new Error('SOURCING_CANDIDATE_ITEM_ID_REQUIRED');
+      if ([...this.products.values()].some((item) => item.id !== product.id && item.accountId === product.accountId && item.externalProductRef === itemId)) throw new Error('PRODUCT_EXTERNAL_REF_CONFLICT');
+      product.externalProductRef = itemId; product.status = 'published'; product.autoReplyEnabled = true; product.autoReplyEnabledAt = new Date().toISOString();
+      candidate.workflowStatus = 'published'; candidate.publishedProductId = product.id; candidate.publishedItemId = itemId; delete candidate.activePublishRequestId; delete candidate.activePublishLeaseExpiresAt;
+    } else {
+      product.status = 'draft'; product.configVersion += 1;
+      candidate.workflowStatus = 'draft_created'; delete candidate.activePublishRequestId; delete candidate.activePublishLeaseExpiresAt; delete candidate.lastPublishFailureCode;
+    }
+    candidate.version += 1; candidate.updatedAt = new Date().toISOString(); product.updatedAt = candidate.updatedAt;
+    return { candidate: structuredClone(candidate), product: this.productDetail(product) };
+  }
+
+  async completeSourcingCandidatePublish(input: { adminId: string; candidateId: string; draftProductId: string; requestId: string; expectedProductVersion: number; itemId: string; title: string; description: string; categoryCode: string; priceMinor: number; attributes: Record<string, unknown> }): Promise<{ candidate: SourcingCandidateRecord; product: ProductRecord } | undefined> {
+    const candidate = await this.getSourcingCandidate(input.adminId, input.candidateId); const product = await this.getProduct(input.adminId, input.draftProductId);
+    if (!candidate || !product || candidate.draftProductId !== input.draftProductId || candidate.activePublishRequestId !== input.requestId || candidate.workflowStatus !== 'publishing') return undefined;
+    const stored = this.sourcingCandidates.get(input.candidateId)!; const storedProduct = this.products.get(input.draftProductId)!;
+    if (storedProduct.status !== 'publishing' || storedProduct.configVersion !== input.expectedProductVersion) throw new Error('PRODUCT_VERSION_CONFLICT');
+    storedProduct.externalProductRef = input.itemId; storedProduct.title = input.title; storedProduct.description = input.description; storedProduct.categoryCode = input.categoryCode; storedProduct.priceMinor = input.priceMinor; storedProduct.attributes = structuredClone(input.attributes); storedProduct.status = 'published'; storedProduct.autoReplyEnabled = true; storedProduct.autoReplyEnabledAt = new Date().toISOString(); storedProduct.configVersion += 1; storedProduct.updatedAt = new Date().toISOString();
+    stored.workflowStatus = 'published'; stored.publishedProductId = storedProduct.id; stored.publishedItemId = input.itemId; delete stored.activePublishRequestId; delete stored.activePublishLeaseExpiresAt; delete stored.lastPublishFailureCode; stored.version += 1; stored.updatedAt = storedProduct.updatedAt;
+    return { candidate: structuredClone(stored), product: this.productDetail(storedProduct) };
+  }
+
   async getAutoReplyProduct(adminId: string, query: AutoReplyProductLookup): Promise<AutoReplyProductContext | undefined> {
     const scopedAccountIds = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));
     if (!scopedAccountIds.has(query.accountId)) return undefined;

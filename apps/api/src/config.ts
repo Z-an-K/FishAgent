@@ -8,6 +8,7 @@ import { resolveProductAutomationLiveConfig, type ProductAutomationExecutionMode
 import { resolveAutoReplyRepairMode, type AutoReplyRepairMode } from './auto-reply-repair-config.js';
 import type { XianyuVerificationBrowserMode } from './xianyu-verification-browser.js';
 import type { XianyuSliderMode } from './xianyu-slider-solver.js';
+import type { SourcingRuntimeConfig } from './sourcing.js';
 
 export type AgentRuntimeMode = 'pi' | 'in-process';
 export type AutoReplySendMode = 'simulate' | 'live';
@@ -78,6 +79,7 @@ export interface AppConfig {
   tailscaleGatewayToken?: string;
   tailscaleGatewayProxyHost?: string;
   tailscaleGatewaySocksPort?: number;
+  sourcing?: SourcingRuntimeConfig;
 }
 
 export const DEFAULT_DATABASE_URL = 'postgres://xianyu:xianyu_dev_only@127.0.0.1:5432/xianyu_agent';
@@ -170,6 +172,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     tailscaleGatewayToken: env.TAILSCALE_GATEWAY_TOKEN?.trim() || undefined,
     tailscaleGatewayProxyHost: env.TAILSCALE_GATEWAY_PROXY_HOST?.trim() || undefined,
     tailscaleGatewaySocksPort: positiveNumber(env.TAILSCALE_GATEWAY_SOCKS_PORT, 18091),
+    sourcing: {
+      xianyu: externalSourceConfig(env.XIANYU_SOURCING_COMMAND, env.XIANYU_SOURCING_ARGS, env.SOURCING_COMMAND_TIMEOUT_MS),
+      supplier1688: externalSourceConfig(env.SUPPLIER_1688_COMMAND, env.SUPPLIER_1688_ARGS, env.SOURCING_COMMAND_TIMEOUT_MS),
+      supplierPdd: externalSourceConfig(env.SUPPLIER_PDD_MCP_COMMAND, env.SUPPLIER_PDD_MCP_ARGS, env.SOURCING_COMMAND_TIMEOUT_MS, env.SUPPLIER_PDD_MCP_CWD, env.SUPPLIER_PDD_MCP_ENV),
+    },
   };
 }
 
@@ -198,6 +205,33 @@ function positiveIntegerOrUndefined(value: string | undefined): number | undefin
   if (!value) return undefined;
   const parsed = Number(value);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function externalSourceConfig(command: string | undefined, argsJson: string | undefined, timeout: string | undefined, cwd?: string, envJson?: string) {
+  const args = parseStringArray(argsJson);
+  return { command: command?.trim() || undefined, args, timeoutMs: positiveNumber(timeout, 30_000), cwd: cwd?.trim() || undefined, env: parsePddEnvironment(envJson) };
+}
+
+function parseStringArray(value: string | undefined): string[] {
+  if (!value?.trim()) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function parsePddEnvironment(value: string | undefined): Record<string, string> | undefined {
+  if (!value?.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const entries = Object.entries(parsed).filter(([key, entry]) => /^PDD_[A-Z0-9_]+$/u.test(key) && typeof entry === 'string');
+    return Object.fromEntries(entries.map(([key, entry]) => [key, entry as string]));
+  } catch {
+    return undefined;
+  }
 }
 
 function normalizeVerificationBrowserMode(value: string | undefined): XianyuVerificationBrowserMode {

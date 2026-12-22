@@ -83,3 +83,9 @@ VS5A 回滚边界：先关闭 `/api/v1/conversations/{id}/events` 实时订阅�
 - Apply：在 `078_account_proxy_settings.sql` 之后执行 `079_account_proxy_tailscale_exit_node.sql`；幂等扩展 `accounts.account_proxy_configs` 的 `mode` 约束以支持 `tailscale_exit_node`，并增加 `exit_node_ip`、`exit_node_name` 列与部分索引。
 - Verify：验证 `mode='tailscale_exit_node'` 必填 `exit_node_ip`，且原有 `direct` 与 `proxy` 行保持完全兼容。
 - Rollback：将 `tailscale_exit_node` 账号切回 `direct` 或 `proxy` 后再回退应用版本；保留新增列不做破坏性删除。
+
+## 082 选品候选迁移纪律
+
+- Apply：在商品目录迁移完成后执行 `082_sourcing_candidates.sql`。候选按管理员、闲鱼账号和来源身份幂等保存，快照只包含归一化需求/报价证据、需求信号分、匹配分和风险标记。发布 claim 保存 5 分钟租约，超时后运营可人工核验外部发布结果。
+- Verify：检查 `sourcing.candidates` 的账号范围、唯一来源身份、版本号和 `workflow_status` 约束，并验证报价刷新、发现/拒绝/草稿创建版本 CAS、发布租约超时核验与服务重启后的读取。
+- Rollback：先停用候选发现、审核和草稿入口，保留候选快照及已关联商品，不删除商品或审计记录。确认旧版本不读取该 schema 后再回退应用，候选表结构可保留。

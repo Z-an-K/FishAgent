@@ -2,7 +2,7 @@ import type { PoolClient } from 'pg';
 
 // Ownership follows account_id and incoming foreign keys only. Never infer
 // ownership from arbitrary business JSON or from the account's administrator.
-const schemas = ['accounts', 'auth', 'products', 'orders', 'coupons', 'messages', 'execution', 'automation', 'workspace', 'observability', 'settings', 'public'];
+const schemas = ['accounts', 'auth', 'products', 'orders', 'coupons', 'messages', 'execution', 'automation', 'workspace', 'observability', 'settings', 'sourcing', 'public'];
 const quote = (value: string) => `"${value.replaceAll('"', '""')}"`;
 const tableName = (key: string) => key.split('.').map(quote).join('.');
 type Edge = { child: string; parent: string; columns: string[]; references: string[] };

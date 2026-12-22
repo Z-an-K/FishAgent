@@ -4,6 +4,7 @@ export type PageKey =
   | 'accounts'
   | 'messages'
   | 'products'
+  | 'sourcing'
   | 'coupons'
   | 'orders'
   | 'agent-dynamics'
@@ -23,6 +24,7 @@ export const navItems: NavItem[] = [
   { key: 'accounts', label: '账号管理', sub: '登录与状态', icon: 'user' },
   { key: 'messages', label: '在线聊天', sub: '会话与回复', icon: 'inbox' },
   { key: 'products', label: '商品管理', sub: '商品与发布', icon: 'box' },
+  { key: 'sourcing', label: '选品研究', sub: '需求与比价', icon: 'search' },
   { key: 'coupons', label: '卡券管理', sub: '交付配置与生成', icon: 'ticket' },
   { key: 'orders', label: '订单管理', sub: '交易与发货', icon: 'cart' },
   { key: 'agent-dynamics', label: 'Agent 动态', sub: '运行监控', icon: 'activity' },
