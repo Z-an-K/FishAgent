@@ -49,7 +49,7 @@
 
 ## FishAgent 接入契约
 
-新增只读入口 `GET /api/v1/sourcing/preview?keyword=...&limit=...`。返回结果包含：
+新增只读入口 `GET /api/v1/sourcing/preview?keyword=...&limit=...`，仅平台管理员角色可调用，避免团队普通账号消耗共享供应商配额或读取运营数据。返回结果包含：
 
 - 闲鱼需求商品及 `wantCount`、浏览量、收藏量、价格、观察时间和来源摘要
 - PDD/1688 供应商商品及价格、运费、MOQ、库存、规格来源和观察时间
@@ -57,19 +57,25 @@
 - 预计利润和风险标记
 - 每个 provider 的 `ok`、`not_configured` 或 `failed` 状态
 
-该入口不创建商品、不发布闲鱼商品、不下供应商订单，也不写入第三方 Cookie。候选结果只允许进入后续人工审核和商品草稿流程。
+该入口不创建商品、不发布闲鱼商品、不下供应商订单，也不写入第三方 Cookie。候选结果只允许进入后续人工审核和商品草稿流程。利润只有在闲鱼拟售价、供应商商品价和供应商运费都已知时才会显示，售价减去商品价与运费的结果属于预估值，不包含平台费和售后准备金。
 
 ## 配置
 
 ```dotenv
 XIANYU_SOURCING_COMMAND=xianyu
-SUPPLIER_1688_COMMAND=1688
-SUPPLIER_PDD_MCP_COMMAND=
-SUPPLIER_PDD_MCP_ARGS=[]
+SUPPLIER_1688_COMMAND=/absolute/path/to/1688-binary
+SUPPLIER_PDD_MCP_COMMAND=uv
+SUPPLIER_PDD_MCP_ARGS=["run","--project","C:/path/to/dsh-shopping-mcp","shopping-mcp"]
+SUPPLIER_PDD_MCP_CWD=C:/path/to/dsh-shopping-mcp
+SUPPLIER_PDD_MCP_ENV={"PDD_CLIENT_ID":"...","PDD_CLIENT_SECRET":"...","PDD_PID":"..."}
 SOURCING_COMMAND_TIMEOUT_MS=30000
 ```
 
-`XIANYU_SOURCING_ARGS` 和 `SUPPLIER_1688_ARGS` 接收 JSON 字符串数组。不要把 Cookie、Token、密码或浏览器 profile 路径提交到 Git。
+`XIANYU_SOURCING_ARGS` 和 `SUPPLIER_1688_ARGS` 接收 JSON 字符串数组。外部命令必须是可执行二进制或解释器，FishAgent 不通过 shell 启动 `.cmd`/`.bat` 文件，避免搜索关键词作为命令参数时触发 shell 注入。Windows npm 安装的 1688 CLI shim 是 `.cmd` 文件，可配置 `node.exe` 为命令，并把其 JS CLI 入口放入 JSON args。
+
+外部子进程只继承最小系统环境，例如 `PATH`、用户目录和临时目录。PDD MCP 官方接口凭证为 `PDD_CLIENT_ID`、`PDD_CLIENT_SECRET` 和 `PDD_PID`。可放在外部 MCP 项目自己的本地 `.env` 文件中，再设置该项目目录为 `SUPPLIER_PDD_MCP_CWD`，或通过本地忽略的 `SUPPLIER_PDD_MCP_ENV` JSON object 显式传递。FishAgent 只接受 `PDD_` 前缀的字符串键，拒绝 `PATH`、`NODE_OPTIONS`、动态库注入和其他进程控制变量。不要将 Cookie、Token、密码或生产密钥放进通用子进程环境。
+
+PDD 的 `search_products` 要求 `page_size` 至少为 10。FishAgent 对外仍允许 1 到 50 的统一结果上限，但调用 PDD 时会将请求页大小提升到至少 10，再截取返回结果。搜索关键词最多 200 个字符。PDD 查询在 API 进程内按关键词和结果数缓存 15 分钟，最多保留 256 条记录，并对不同查询保持至少 3 秒的启动间隔，同时合并相同关键词的并发请求。多 API 副本的配额协调仍应由部署层保证。
 
 ## 当前限制
 

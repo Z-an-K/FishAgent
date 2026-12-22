@@ -76,7 +76,7 @@ import {OfficialPasswordDeviceFactory} from './password-device-sdk.js';
 import { AccountProxyService } from './account-proxy-service.js';
 import { AccountProxyError, type AccountProxyInput } from './account-proxy-policy.js';
 import { HttpTailscaleGatewayClient, type TailscaleGatewayClient } from './tailscale-gateway-client.js';
-import { SourcingService } from './sourcing.js';
+import { MAX_SOURCING_KEYWORD_LENGTH, SourcingService } from './sourcing.js';
 
 export interface AppRuntime {
   config: AppConfig;
@@ -1008,8 +1008,10 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     return { statusCode: 200, body: success(ctx, { loggedOut: true }).body };
   }
   if (ctx.path === '/api/v1/sourcing/preview' && ctx.method === 'GET') {
+    if (authContext.admin.role !== 'admin') throw new ServiceError(403, 'FORBIDDEN', 'platform administrator role required for sourcing preview');
     const keyword = optionalString(ctx.query.keyword);
     if (!keyword) throw new ServiceError(422, 'VALIDATION_FAILED', 'keyword is required');
+    if (keyword.length > MAX_SOURCING_KEYWORD_LENGTH) throw new ServiceError(422, 'VALIDATION_FAILED', `keyword must be at most ${MAX_SOURCING_KEYWORD_LENGTH} characters`);
     const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
     if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 50)) throw new ServiceError(422, 'VALIDATION_FAILED', 'limit must be an integer between 1 and 50');
     return { statusCode: 200, body: success(ctx, await runtime.sourcing.preview({ keyword, limit })).body };

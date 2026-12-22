@@ -8,6 +8,8 @@ import {
   XianyuCliDemandSource,
 } from './sourcing-external.js';
 
+export const MAX_SOURCING_KEYWORD_LENGTH = 200;
+
 export interface SourcingRuntimeConfig {
   xianyu: ExternalSourceConfig;
   supplier1688: ExternalSourceConfig;
@@ -15,11 +17,20 @@ export interface SourcingRuntimeConfig {
 }
 
 export class SourcingService {
-  constructor(private readonly config: SourcingRuntimeConfig) {}
+  private readonly xianyuSource: XianyuCliDemandSource;
+  private readonly supplier1688Source: Alibaba1688CliSupplierSource;
+  private readonly supplierPddSource: PddShoppingMcpSource;
+
+  constructor(private readonly config: SourcingRuntimeConfig) {
+    this.xianyuSource = new XianyuCliDemandSource(config.xianyu);
+    this.supplier1688Source = new Alibaba1688CliSupplierSource(config.supplier1688);
+    this.supplierPddSource = new PddShoppingMcpSource(config.supplierPdd);
+  }
 
   async preview(input: { keyword: string; limit?: number }): Promise<SourcingPreview> {
     const keyword = input.keyword.trim();
     if (!keyword) throw new Error('SOURCING_KEYWORD_REQUIRED');
+    if (keyword.length > MAX_SOURCING_KEYWORD_LENGTH) throw new Error('SOURCING_KEYWORD_TOO_LONG');
     const limit = Math.min(50, Math.max(1, Math.trunc(input.limit ?? 20)));
     const generatedAt = new Date().toISOString();
     const sources: SourcingPreview['sources'] = {
@@ -35,7 +46,7 @@ export class SourcingService {
   private async readDemand(keyword: string, limit: number, sources: SourcingPreview['sources']) {
     if (!this.config.xianyu.command?.trim()) return [];
     try {
-      const rows = await new XianyuCliDemandSource(this.config.xianyu).search(keyword, limit);
+      const rows = await this.xianyuSource.search(keyword, limit);
       sources.xianyu.status = 'ok';
       return rows;
     } catch (error) {
@@ -47,8 +58,8 @@ export class SourcingService {
 
   private async readSuppliers(keyword: string, limit: number, sources: SourcingPreview['sources']) {
     const tasks = [
-      this.readSupplier('1688', sources, () => new Alibaba1688CliSupplierSource(this.config.supplier1688).search(keyword, limit)),
-      this.readSupplier('pdd', sources, () => new PddShoppingMcpSource(this.config.supplierPdd).search(keyword, limit)),
+      this.readSupplier('1688', sources, () => this.supplier1688Source.search(keyword, limit)),
+      this.readSupplier('pdd', sources, () => this.supplierPddSource.search(keyword, limit)),
     ];
     const results = await Promise.all(tasks);
     return results.flat();
@@ -62,7 +73,7 @@ export class SourcingService {
       sources[provider].status = 'ok';
       return rows;
     } catch (error) {
-      sources[provider].status = 'failed';
+      sources[provider].status = error instanceof ExternalCommandError && error.code === 'PROVIDER_MOCK_MODE' ? 'not_configured' : 'failed';
       sources[provider].message = safeSourceError(error);
       return [];
     }
