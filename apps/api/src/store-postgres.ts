@@ -22,6 +22,9 @@ import { splitDataContent } from './coupon-delivery.js';
 import { removeCouponBatchFromAutomationConfig } from './product-automation-coupon.js';
 import { DEFAULT_AUTO_REPLY_AGENT_CONFIG, millisecondsToSeconds } from './auto-reply-agent-settings.js';
 import type { PaymentEventJob } from './domain.js';
+import type { SourcingCandidateListResult, SourcingCandidateRecord, SourcingCandidateSnapshot, SourcingCandidateWorkflowStatus } from './domain.js';
+
+function compareSourcingCandidates(left: SourcingCandidateRecord, right: SourcingCandidateRecord): number { return (right.demandSignalScore ?? 0) - (left.demandSignalScore ?? 0) || right.matchScore - left.matchScore || (right.estimatedProfitMinor ?? Number.NEGATIVE_INFINITY) - (left.estimatedProfitMinor ?? Number.NEGATIVE_INFINITY) || right.lastSeenAt.localeCompare(left.lastSeenAt) || left.id.localeCompare(right.id); }
 
 type Row = Record<string, unknown>;
 const PRODUCT_COUPON_BATCHES_SELECT = `(select coalesce(json_agg(json_build_object('id', cb.sequence_id, 'label', cb.label) order by binding.priority desc, binding.created_at, cb.sequence_id), '[]'::json) from coupons.coupon_bindings binding join coupons.coupon_batches cb on cb.id=binding.coupon_batch_id where binding.product_id=p.id and binding.status='active' and cb.status <> 'voided') as coupon_batches`;
@@ -508,6 +511,134 @@ export class PostgresStore implements Store {
     const offsetIndex = params.length + 2;
     const rows = await this.pool.query(`select p.*, (select count(*)::int from products.product_skus sku where sku.product_id=p.id and sku.status <> 'archived') as sku_count, (select count(*)::int from products.asset_refs asset where asset.product_id=p.id and asset.status <> 'archived') as asset_count, ${PRODUCT_COUPON_BATCHES_SELECT} from products.products p where ${where} order by ${sortColumn} ${sortOrder}${sortNulls}, p.id limit $${limitIndex} offset $${offsetIndex}`, [...params, pageSize, (page - 1) * pageSize]);
     return { items: rows.rows.map((row) => this.toProduct(row)), page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) };
+  }
+  async upsertSourcingCandidates(input: { adminId: string; accountId: string; keyword: string; candidates: Array<SourcingCandidateSnapshot & { sourceIdentity: string }> }): Promise<SourcingCandidateRecord[]> {
+    if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+    const saved: SourcingCandidateRecord[] = [];
+    for (const observation of input.candidates) {
+      const result = await this.pool.query("insert into sourcing.candidates (admin_id,account_id,keyword,source_identity,snapshot_json) values ($1,$2,$3,$4,$5::jsonb) on conflict (admin_id,account_id,source_identity) do update set keyword=excluded.keyword,snapshot_json=case when sourcing.candidates.workflow_status in ('discovered','draft_created') then excluded.snapshot_json else sourcing.candidates.snapshot_json end,last_seen_at=now(),version=sourcing.candidates.version+case when sourcing.candidates.workflow_status in ('discovered','draft_created') then 1 else 0 end,updated_at=now() returning *", [input.adminId, input.accountId, input.keyword, observation.sourceIdentity, JSON.stringify(observation)]);
+      saved.push(this.toSourcingCandidate(result.rows[0]));
+    }
+    return saved.sort(compareSourcingCandidates);
+  }
+  async listSourcingCandidates(adminId: string, query: { accountId: string; workflowStatus?: SourcingCandidateWorkflowStatus; page?: number; pageSize?: number }): Promise<SourcingCandidateListResult> {
+    if (!(await this.hasAccountScope(adminId, query.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+    const page = query.page ?? 1; const pageSize = query.pageSize ?? 25; const status = query.workflowStatus;
+    const params: unknown[] = [adminId, query.accountId];
+    const statusClause = status ? ' and c.workflow_status=$3' : '';
+    if (status) params.push(status);
+    const count = await this.pool.query('select count(*)::int as count from sourcing.candidates c where c.admin_id=$1 and c.account_id=$2' + statusClause, params);
+    const limitIndex = params.length + 1; const offsetIndex = params.length + 2;
+    const rows = await this.pool.query("select c.* from sourcing.candidates c where c.admin_id=$1 and c.account_id=$2" + statusClause + " order by coalesce(nullif(c.snapshot_json->>'demandSignalScore','')::numeric,0) desc, coalesce(nullif(c.snapshot_json->>'matchScore','')::numeric,0) desc, coalesce(nullif(c.snapshot_json->>'estimatedProfitMinor','')::numeric,-1000000000000000000) desc, c.last_seen_at desc,c.id limit $" + limitIndex + " offset $" + offsetIndex, [...params, pageSize, (page - 1) * pageSize]);
+    const total = Number(count.rows[0]?.count ?? 0);
+    return { items: rows.rows.map((row) => this.toSourcingCandidate(row)), page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) };
+  }
+  async getSourcingCandidate(adminId: string, candidateId: string): Promise<SourcingCandidateRecord | undefined> {
+    const result = await this.pool.query('select c.* from sourcing.candidates c where c.id=$1 and c.admin_id=$2 and exists (select 1 from auth.account_scopes s where s.admin_id=$2 and s.account_id=c.account_id and s.status=\'active\' and (s.expires_at is null or s.expires_at>now()))', [candidateId, adminId]);
+    return result.rows[0] ? this.toSourcingCandidate(result.rows[0]) : undefined;
+  }
+  async rejectSourcingCandidate(input: { adminId: string; candidateId: string; expectedVersion: number }): Promise<SourcingCandidateRecord | undefined> {
+    const result = await this.pool.query("update sourcing.candidates c set workflow_status='rejected',reviewed_at=now(),version=c.version+1,updated_at=now() where c.id=$1 and c.admin_id=$2 and c.version=$3 and c.workflow_status='discovered' and exists (select 1 from auth.account_scopes s where s.admin_id=$2 and s.account_id=c.account_id and s.status='active' and (s.expires_at is null or s.expires_at>now())) returning c.*", [input.candidateId, input.adminId, input.expectedVersion]);
+    if (result.rows[0]) return this.toSourcingCandidate(result.rows[0]);
+    const current = await this.getSourcingCandidate(input.adminId, input.candidateId);
+    if (current && current.version !== input.expectedVersion) throw new Error('SOURCING_CANDIDATE_VERSION_CONFLICT');
+    if (current) throw new Error('SOURCING_CANDIDATE_TRANSITION_INVALID');
+    return undefined;
+  }
+  async createProductDraftFromSourcingCandidate(input: { adminId: string; candidateId: string; expectedVersion: number }): Promise<{ candidate: SourcingCandidateRecord; product: ProductRecord } | undefined> {
+    const client = await this.pool.connect();
+    let productId: string | undefined;
+    let candidateRow: Row | undefined;
+    try {
+      await client.query('begin');
+      const selected = await client.query("select c.* from sourcing.candidates c where c.id=$1 and c.admin_id=$2 and exists(select 1 from auth.account_scopes s where s.admin_id=$2 and s.account_id=c.account_id and s.status='active' and (s.expires_at is null or s.expires_at>now())) for update", [input.candidateId,input.adminId]);
+      if (!selected.rows[0]) { await client.query('rollback'); return undefined; }
+      const current = this.toSourcingCandidate(selected.rows[0]);
+      if (current.workflowStatus === 'draft_created' && current.draftProductId) { productId = current.draftProductId; candidateRow = selected.rows[0]; await client.query('commit'); }
+      else {
+        if (current.version !== input.expectedVersion) throw new Error('SOURCING_CANDIDATE_VERSION_CONFLICT');
+        if (current.workflowStatus !== 'discovered') throw new Error('SOURCING_CANDIDATE_TRANSITION_INVALID');
+        if (current.estimatedProfitMinor === undefined || current.estimatedProfitMinor <= 0) throw new Error('SOURCING_CANDIDATE_PROFIT_GATE_FAILED');
+        productId = createId();
+        const attributes = { sourcing: { candidateId: current.id, keyword: current.keyword, sourceIdentity: current.sourceIdentity, demand: current.demand, offer: current.offer, matchScore: current.matchScore, demandSignalScore: current.demandSignalScore, selectionReasons: current.selectionReasons, estimatedProfitMinor: current.estimatedProfitMinor, estimatedMargin: current.estimatedMargin, riskFlags: current.riskFlags } };
+        await client.query("insert into products.products (id,account_id,title,attributes_json,price_minor,status,source,auto_reply_enabled,auto_reply_enabled_at) values ($1,$2,$3,$4::jsonb,$5,'draft','local',false,null)", [productId,current.accountId,current.demand.title,JSON.stringify(attributes),current.demand.priceMinor ?? null]);
+        const updated = await client.query("update sourcing.candidates set workflow_status='draft_created',draft_product_id=$1,reviewed_at=now(),version=version+1,updated_at=now() where id=$2 and version=$3 returning *", [productId,current.id,current.version]);
+        if (!updated.rows[0]) throw new Error('SOURCING_CANDIDATE_VERSION_CONFLICT');
+        candidateRow = updated.rows[0]; await client.query('commit');
+      }
+    } catch (error) { await client.query('rollback').catch(() => undefined); throw error; } finally { client.release(); }
+    const product = productId ? await this.getProduct(input.adminId, productId) : undefined;
+    if (!product || !candidateRow) throw new Error('SOURCING_DRAFT_READBACK_FAILED');
+    return { candidate: this.toSourcingCandidate(candidateRow), product };
+  }
+  async claimSourcingCandidatePublish(input: { adminId: string; candidateId: string; draftProductId: string; expectedCandidateVersion: number; expectedProductVersion: number; requestId: string }): Promise<SourcingCandidateRecord | undefined> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const selected = await client.query("select c.*,p.config_version product_config_version,p.status product_status from sourcing.candidates c join products.products p on p.id=c.draft_product_id where c.id=$1 and c.admin_id=$2 and c.draft_product_id=$3 and exists(select 1 from auth.account_scopes s where s.admin_id=$2 and s.account_id=c.account_id and s.status='active' and (s.expires_at is null or s.expires_at>now())) for update of c,p", [input.candidateId,input.adminId,input.draftProductId]);
+      if (!selected.rows[0]) { await client.query('rollback'); return undefined; }
+      const current = this.toSourcingCandidate(selected.rows[0]);
+      if (current.version !== input.expectedCandidateVersion) throw new Error('SOURCING_CANDIDATE_VERSION_CONFLICT');
+      if (current.workflowStatus !== 'draft_created' || Number(selected.rows[0].product_config_version) !== input.expectedProductVersion || selected.rows[0].product_status !== 'draft') throw new Error('PRODUCT_VERSION_CONFLICT');
+      const product = await client.query("update products.products set status='publishing',config_version=config_version+1,updated_at=now() where id=$1 and status='draft' and config_version=$2 returning id", [input.draftProductId,input.expectedProductVersion]);
+      if (!product.rows[0]) throw new Error('PRODUCT_VERSION_CONFLICT');
+      const candidate = await client.query("update sourcing.candidates set workflow_status='publishing',active_publish_request_id=$1,active_publish_lease_expires_at=now()+interval '5 minutes',version=version+1,updated_at=now() where id=$2 and admin_id=$3 returning *", [input.requestId,input.candidateId,input.adminId]);
+      await client.query('commit');
+      return this.toSourcingCandidate(candidate.rows[0]);
+    } catch (error) { await client.query('rollback').catch(() => undefined); throw error; } finally { client.release(); }
+  }
+  async finishSourcingCandidatePublish(input: { adminId: string; candidateId: string; requestId: string; outcome: 'retryable_failure' | 'unknown'; failureCode: string }): Promise<SourcingCandidateRecord | undefined> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const result = await client.query("update sourcing.candidates set workflow_status=$1,last_publish_failure_code=$2,active_publish_request_id=null,active_publish_lease_expires_at=null,version=version+1,updated_at=now() where id=$3 and admin_id=$4 and workflow_status='publishing' and active_publish_request_id=$5 returning *", [input.outcome === 'unknown' ? 'publish_unknown' : 'draft_created',input.failureCode,input.candidateId,input.adminId,input.requestId]);
+      if (!result.rows[0]) { await client.query('rollback'); return undefined; }
+      if (input.outcome === 'retryable_failure') await client.query("update products.products set status='draft',config_version=config_version+1,updated_at=now() where id=$1 and status='publishing'", [result.rows[0].draft_product_id]);
+      await client.query('commit');
+      return this.toSourcingCandidate(result.rows[0]);
+    } catch (error) { await client.query('rollback').catch(() => undefined); throw error; } finally { client.release(); }
+  }
+  async renewSourcingCandidatePublishLease(input: { adminId: string; candidateId: string; requestId: string }): Promise<boolean> {
+    const result = await this.pool.query("update sourcing.candidates c set active_publish_lease_expires_at=now()+interval '5 minutes',updated_at=now() where c.id=$1 and c.admin_id=$2 and c.workflow_status='publishing' and c.active_publish_request_id=$3 and exists(select 1 from auth.account_scopes s where s.admin_id=$2 and s.account_id=c.account_id and s.status='active' and (s.expires_at is null or s.expires_at>now())) returning c.id", [input.candidateId,input.adminId,input.requestId]);
+    return result.rows.length > 0;
+  }
+  async reconcileSourcingCandidatePublish(input: { adminId: string; candidateId: string; expectedVersion: number; outcome: 'confirmed_published' | 'confirmed_not_published'; itemId?: string }): Promise<{ candidate: SourcingCandidateRecord; product: ProductRecord } | undefined> {
+    if (input.outcome === 'confirmed_published' && !input.itemId?.trim()) throw new Error('SOURCING_CANDIDATE_ITEM_ID_REQUIRED');
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const selected = await client.query("select c.* from sourcing.candidates c join products.products p on p.id=c.draft_product_id where c.id=$1 and c.admin_id=$2 and c.workflow_status in ('publish_unknown','publishing') and (c.workflow_status='publish_unknown' or c.active_publish_lease_expires_at is null or c.active_publish_lease_expires_at <= now()) and p.status='publishing' and exists(select 1 from auth.account_scopes s where s.admin_id=$2 and s.account_id=c.account_id and s.status='active' and (s.expires_at is null or s.expires_at>now())) for update of c,p", [input.candidateId,input.adminId]);
+      if (!selected.rows[0]) { await client.query('rollback'); return undefined; }
+      const current = this.toSourcingCandidate(selected.rows[0]);
+      if (current.version !== input.expectedVersion) throw new Error('SOURCING_CANDIDATE_VERSION_CONFLICT');
+      const productId = current.draftProductId!;
+      if (input.outcome === 'confirmed_published') {
+        await client.query("update products.products set external_product_ref=$1,status='published',auto_reply_enabled=true,auto_reply_enabled_at=now(),config_version=config_version+1,updated_at=now() where id=$2 and status='publishing'", [input.itemId!.trim(),productId]);
+        const candidate = await client.query("update sourcing.candidates set workflow_status='published',published_product_id=$1,published_item_id=$2,active_publish_request_id=null,active_publish_lease_expires_at=null,last_publish_failure_code=null,version=version+1,updated_at=now() where id=$3 and workflow_status in ('publish_unknown','publishing') and version=$4 returning *", [productId,input.itemId!.trim(),input.candidateId,current.version]);
+        if (!candidate.rows[0]) throw new Error('SOURCING_CANDIDATE_VERSION_CONFLICT');
+        await client.query('commit');
+        return { candidate: this.toSourcingCandidate(candidate.rows[0]), product: (await this.getProduct(input.adminId, productId))! };
+      }
+      await client.query("update products.products set status='draft',config_version=config_version+1,updated_at=now() where id=$1 and status='publishing'", [productId]);
+      const candidate = await client.query("update sourcing.candidates set workflow_status='draft_created',active_publish_request_id=null,active_publish_lease_expires_at=null,last_publish_failure_code=null,version=version+1,updated_at=now() where id=$1 and workflow_status in ('publish_unknown','publishing') and version=$2 returning *", [input.candidateId,current.version]);
+      if (!candidate.rows[0]) throw new Error('SOURCING_CANDIDATE_VERSION_CONFLICT');
+      await client.query('commit');
+      return { candidate: this.toSourcingCandidate(candidate.rows[0]), product: (await this.getProduct(input.adminId, productId))! };
+    } catch (error) { await client.query('rollback').catch(() => undefined); throw error; } finally { client.release(); }
+  }
+  async completeSourcingCandidatePublish(input: { adminId: string; candidateId: string; draftProductId: string; requestId: string; expectedProductVersion: number; itemId: string; title: string; description: string; categoryCode: string; priceMinor: number; attributes: Record<string, unknown> }): Promise<{ candidate: SourcingCandidateRecord; product: ProductRecord } | undefined> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const current = await client.query("select c.* from sourcing.candidates c where c.id=$1 and c.admin_id=$2 and c.workflow_status='publishing' and c.active_publish_request_id=$3 and c.draft_product_id=$4 for update", [input.candidateId,input.adminId,input.requestId,input.draftProductId]);
+      if (!current.rows[0]) { await client.query('rollback'); return undefined; }
+      const product = await client.query("update products.products set external_product_ref=$1,status='published',title=$2,description=$3,category_code=$4,price_minor=$5,attributes_json=$6::jsonb,auto_reply_enabled=true,auto_reply_enabled_at=now(),config_version=config_version+1,updated_at=now() where id=$7 and status='publishing' and config_version=$8 returning id", [input.itemId,input.title,input.description,input.categoryCode,input.priceMinor,JSON.stringify(input.attributes),input.draftProductId,input.expectedProductVersion]);
+      if (!product.rows[0]) throw new Error('PRODUCT_VERSION_CONFLICT');
+      const candidate = await client.query("update sourcing.candidates set workflow_status='published',published_product_id=$1,published_item_id=$2,active_publish_request_id=null,active_publish_lease_expires_at=null,last_publish_failure_code=null,version=version+1,updated_at=now() where id=$3 and admin_id=$4 and workflow_status='publishing' and active_publish_request_id=$5 returning *", [input.draftProductId,input.itemId,input.candidateId,input.adminId,input.requestId]);
+      if (!candidate.rows[0]) throw new Error('SOURCING_CANDIDATE_TRANSITION_INVALID');
+      await client.query('commit');
+      return { candidate: this.toSourcingCandidate(candidate.rows[0]), product: (await this.getProduct(input.adminId, input.draftProductId))! };
+    } catch(error) { await client.query('rollback').catch(() => undefined); throw error; } finally { client.release(); }
   }
   async getAutoReplyProduct(adminId: string, query: AutoReplyProductLookup): Promise<AutoReplyProductContext | undefined> {
     const params: unknown[] = [adminId, query.accountId];
@@ -2933,6 +3064,12 @@ export class PostgresStore implements Store {
   private toProduct(row: Row): ProductRecord {
     const attributes = row.attributes_json && typeof row.attributes_json === 'object' && !Array.isArray(row.attributes_json) ? row.attributes_json as Record<string, unknown> : {};
     return { id: String(row.id), accountId: String(row.account_id), externalProductRef: row.external_product_ref ? String(row.external_product_ref) : undefined, title: String(row.title), description: row.description ? String(row.description) : undefined, categoryCode: row.category_code ? String(row.category_code) : undefined, attributes: { ...attributes }, defaultReplyTemplate: row.default_reply_template ? String(row.default_reply_template) : undefined, knowledgeBase: row.knowledge_base ? String(row.knowledge_base) : undefined, configVersion: Number(row.config_version ?? 1), priceMinor: row.price_minor === null || row.price_minor === undefined ? undefined : Number(row.price_minor), status: row.status as ProductRecord['status'], source: (row.source ?? 'local') as ProductRecord['source'], lastSyncedAt: iso(row.last_synced_at), xianyuUpdatedAt: iso(row.xianyu_updated_at), xianyuListRank: row.xianyu_list_rank === null || row.xianyu_list_rank === undefined ? undefined : Number(row.xianyu_list_rank), sourcePayloadDigest: row.source_payload_digest ? String(row.source_payload_digest) : undefined, autoReplyEnabled: row.auto_reply_enabled !== false, autoReplyEnabledAt: iso(row.auto_reply_enabled_at), createdAt: new Date(String(row.created_at)).toISOString(), updatedAt: new Date(String(row.updated_at)).toISOString(), skuCount: Number(row.sku_count ?? 0), assetCount: Number(row.asset_count ?? 0), couponBatches: this.toProductCouponBatches(row.coupon_batches) };
+  }
+  private toSourcingCandidate(row: Row): SourcingCandidateRecord {
+    const snapshot = row.snapshot_json && typeof row.snapshot_json === 'object' && !Array.isArray(row.snapshot_json) ? row.snapshot_json as Record<string, unknown> : {};
+    const demand = snapshot.demand as SourcingCandidateRecord['demand'];
+    const offer = snapshot.offer as SourcingCandidateRecord['offer'];
+    return { id: String(row.id), adminId: String(row.admin_id), accountId: String(row.account_id), keyword: String(row.keyword), sourceIdentity: String(row.source_identity), demand, offer, matchScore: Number(snapshot.matchScore ?? 0), demandSignalScore: snapshot.demandSignalScore === undefined ? undefined : Number(snapshot.demandSignalScore), selectionReasons: Array.isArray(snapshot.selectionReasons) ? snapshot.selectionReasons.map(String) : [], estimatedProfitMinor: snapshot.estimatedProfitMinor === undefined ? undefined : Number(snapshot.estimatedProfitMinor), estimatedMargin: snapshot.estimatedMargin === undefined ? undefined : Number(snapshot.estimatedMargin), riskFlags: Array.isArray(snapshot.riskFlags) ? snapshot.riskFlags.map(String) : [], workflowStatus: row.workflow_status as SourcingCandidateWorkflowStatus, version: Number(row.version), activePublishRequestId: row.active_publish_request_id ? String(row.active_publish_request_id) : undefined, activePublishLeaseExpiresAt: iso(row.active_publish_lease_expires_at), firstSeenAt: dateIso(row.first_seen_at), lastSeenAt: dateIso(row.last_seen_at), reviewedAt: iso(row.reviewed_at), draftProductId: row.draft_product_id ? String(row.draft_product_id) : undefined, publishedProductId: row.published_product_id ? String(row.published_product_id) : undefined, publishedItemId: row.published_item_id ? String(row.published_item_id) : undefined, lastPublishFailureCode: row.last_publish_failure_code ? String(row.last_publish_failure_code) : undefined, createdAt: dateIso(row.created_at), updatedAt: dateIso(row.updated_at) };
   }
   private toAutoReplyProduct(row: Row): AutoReplyProductContext {
     return {

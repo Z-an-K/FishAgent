@@ -99,6 +99,19 @@ export interface ProductPublishResult {
   };
 }
 
+export interface SourcingExternalPublishResult {
+  itemId: string;
+  itemUrl: string;
+  category: { catId: string; catName: string; channelCatId: string; tbCatId?: string };
+  postageMode: ProductPostageMode;
+  priceMinor: number;
+  title: string;
+  description: string;
+  imageUrls: string[];
+  attributes: Record<string, unknown>;
+  replay: ProductPublishResult['replay'];
+}
+
 export interface ProductDescriptionOptimizeInput {
   adminId: string;
   accountId: string;
@@ -170,6 +183,28 @@ export class ProductPublishService {
     });
     await this.audit({ actorId: input.adminId, action: 'product.published', targetRef: product.id, requestId: input.requestId, traceId: input.traceId, accountId: input.accountId, payload: { itemId, itemUrl, priceMinor: input.priceMinor, postageMode: input.postageMode, imageCount: imageUrls.length, replaySteps: steps } });
     return { product, itemId, itemUrl, category, postageMode: input.postageMode, imageUrls, replay: { source: 'reference-project', steps } };
+  }
+
+  async publishExternalForSourcing(input: ProductPublishInput, ensureSourcingClaimActive?: () => Promise<void>): Promise<SourcingExternalPublishResult> {
+    validatePublishInput(input);
+    const prepared = await this.prepareRecommendation(input);
+    const { uploaded, steps, category } = prepared;
+    const normalizedCategoryPayload = applySpecOverrides(prepared.recommendation, input.specOverrides, category);
+    await ensureSourcingClaimActive?.();
+    const publishResponse = await this.xianyu.callApi(input.adminId, input.accountId, PRODUCT_PUBLISH_API, '1.0', buildPublishPayload(input, uploaded, normalizedCategoryPayload, category), { spm_cnt: 'a21ybx.publish.0.0', spm_pre: 'a21ybx.home.sidebar.1.46413da6EPl7v5', log_id: '46413da6EPl7v5' });
+    if (!publishResponse.success) throw externalPublishError(publishResponse, '闲鱼商品发布失败');
+    steps.push({ api: PRODUCT_PUBLISH_API, status: 'succeeded' });
+    const itemId = findStringDeep(publishResponse.response?.data, 'itemId', 'item_id', 'itemID', 'id') ?? findStringDeep(publishResponse.response, 'itemId', 'item_id', 'itemID');
+    if (!itemId) throw new ServiceError(502, 'XIANYU_PUBLISH_RESULT_MISSING', '闲鱼发布成功但未返回商品 ID');
+    const imageUrls = uploaded.map((item) => item.url);
+    const replay = { source: 'reference-project' as const, steps };
+    return { itemId, itemUrl: 'https://www.goofish.com/item?id=' + encodeURIComponent(itemId), category, postageMode: input.postageMode, priceMinor: input.priceMinor, title: input.title.trim(), description: input.description.trim(), imageUrls, attributes: { publish: { originalPriceMinor: input.originalPriceMinor, postageMode: input.postageMode, postageMinor: input.postageMinor, location: locationLabel(input.location), imageUrls, category, replaySteps: steps } }, replay };
+  }
+
+  validateSourcingPublish(input: ProductPublishInput): void { validatePublishInput(input); }
+
+  async auditSourcingPublished(input: { adminId: string; accountId: string; productId: string; result: SourcingExternalPublishResult; requestId: string; traceId: string }): Promise<void> {
+    await this.audit({ actorId: input.adminId, action: 'product.published_from_sourcing_candidate', targetRef: input.productId, requestId: input.requestId, traceId: input.traceId, accountId: input.accountId, payload: { itemId: input.result.itemId, itemUrl: input.result.itemUrl, priceMinor: input.result.priceMinor, postageMode: input.result.postageMode, imageCount: input.result.imageUrls.length, replaySteps: input.result.replay.steps } });
   }
 
   private async prepareRecommendation(input: ProductPublishInput | ProductPublishPreviewInput): Promise<{

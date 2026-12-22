@@ -43,6 +43,8 @@ export interface SourcingCandidate {
   demand: DemandListing;
   offer: SupplierOffer;
   matchScore: number;
+  demandSignalScore: number;
+  selectionReasons: string[];
   estimatedProfitMinor?: number;
   estimatedMargin?: number;
   status: 'review' | 'insufficient_data';
@@ -396,17 +398,39 @@ export function buildSourcingCandidates(demand: DemandListing[], offers: Supplie
         ? estimatedProfitMinor / item.priceMinor
         : undefined;
       const riskFlags: string[] = [];
+      const selectionReasons: string[] = [];
+      const demandSignalScore = scoreDemandSignals(item);
+      if ((item.wantCount ?? 0) >= 3) selectionReasons.push('WANT_COUNT_SIGNAL');
+      if ((item.priceMinor ?? 0) >= 100_000) selectionReasons.push('HIGH_TICKET');
+      if (hasBulkPurchaseIntent(item)) selectionReasons.push('BULK_PURCHASE_INTENT');
+      if ((estimatedMargin ?? 0) >= 0.25) selectionReasons.push('PRICE_GAP');
       if (matchScore < 0.25) riskFlags.push('LOW_SPEC_MATCH');
       if (offer.priceMinor === undefined) riskFlags.push('SUPPLIER_PRICE_MISSING');
       if (offer.shippingMinor === undefined) riskFlags.push('SUPPLIER_SHIPPING_UNKNOWN');
       if (item.priceMinor === undefined) riskFlags.push('DEMAND_PRICE_MISSING');
+      if (estimatedProfitMinor !== undefined && estimatedProfitMinor <= 0) riskFlags.push('NON_POSITIVE_GROSS_SPREAD');
+      if (estimatedProfitMinor === undefined) riskFlags.push('GROSS_SPREAD_UNKNOWN');
+      riskFlags.push('PLATFORM_AND_AFTERSALES_COSTS_EXCLUDED');
       if (offer.stock === undefined) riskFlags.push('SUPPLIER_STOCK_UNKNOWN');
       if (offer.stock === 0) riskFlags.push('SUPPLIER_OUT_OF_STOCK');
       if (offer.moq === undefined) riskFlags.push('SUPPLIER_MOQ_UNKNOWN');
-      return { demand: item, offer, matchScore, estimatedProfitMinor, estimatedMargin, status: estimatedProfitMinor === undefined ? 'insufficient_data' as const : 'review' as const, riskFlags };
+      return { demand: item, offer, matchScore, demandSignalScore, selectionReasons, estimatedProfitMinor, estimatedMargin, status: estimatedProfitMinor === undefined ? 'insufficient_data' as const : 'review' as const, riskFlags };
     })
-    .filter(candidate => candidate.matchScore >= 0.25)
-    .sort((a, b) => (b.estimatedProfitMinor ?? Number.NEGATIVE_INFINITY) - (a.estimatedProfitMinor ?? Number.NEGATIVE_INFINITY)));
+    .filter(candidate => candidate.matchScore >= 0.25))
+    .sort((a, b) => b.demandSignalScore - a.demandSignalScore || b.matchScore - a.matchScore || (b.estimatedProfitMinor ?? Number.NEGATIVE_INFINITY) - (a.estimatedProfitMinor ?? Number.NEGATIVE_INFINITY));
+}
+
+function scoreDemandSignals(item: DemandListing): number {
+  const wantScore = Math.min(50, Math.log1p(Math.max(0, item.wantCount ?? 0)) * 12);
+  const collectScore = Math.min(15, Math.log1p(Math.max(0, item.collectCount ?? 0)) * 4);
+  const soldScore = Math.min(10, Math.log1p(Math.max(0, item.soldCount ?? 0)) * 3);
+  const ticketScore = Math.min(15, Math.log1p(Math.max(0, item.priceMinor ?? 0) / 10_000) * 4);
+  const buyingIntentScore = hasBulkPurchaseIntent(item) ? 10 : 0;
+  return Math.round(wantScore + collectScore + soldScore + ticketScore + buyingIntentScore);
+}
+
+function hasBulkPurchaseIntent(item: DemandListing): boolean {
+  return /(?:批发|采购|一批|商用|餐饮|工程|工厂|厂家)/u.test(item.title + ' ' + (item.description ?? ''));
 }
 
 function parseJsonOutput(value: string): unknown {

@@ -54,6 +54,33 @@ test('does not add inventory configuration and forwards structured official loca
   assert.deepEqual(publishData.itemAddrDTO, { addressType: 5, aoiId: 'B0FFFRDS71', aoiName: '深圳湾公园', area: '南山区', cainiaoDivision: '440305', city: '深圳市', poiId: 'B0FFFRDS71', poiName: '深圳湾公园', prov: '广东省' });
 });
 
+test('sourcing lease callback runs after preparation and before the final Xianyu publish call', async () => {
+  const steps: string[] = [];
+  const xianyu = {
+    async uploadChatImage() {
+      steps.push('upload');
+      return { success: true, accountInvalid: false, cookieHeader: 'redacted', url: 'https://img.example/one.png' };
+    },
+    async callApi(_adminId: string, _accountId: string, api: string) {
+      if (api === 'mtop.taobao.idle.kgraph.property.recommend') {
+        steps.push('recommend');
+        return ok({ data: { categoryPredictResult: { catId: 'cat-1', catName: '家居', channelCatId: 'channel-1' } } });
+      }
+      steps.push('publish');
+      return ok({ data: { itemId: 'lease-fenced-item' } });
+    },
+  } as unknown as XianyuMtopClient;
+  const service = new ProductPublishService(xianyu, {} as never, async () => undefined, async () => 'audit-1');
+
+  await service.publishExternalForSourcing({
+    adminId: 'admin-1', accountId: 'account-1', title: '玻璃置物架', description: '商品描述', priceMinor: 19_900,
+    postageMode: 'free', images: [{ filename: 'one.png', contentType: 'image/png', data: Buffer.from('image') }],
+    requestId: 'sourcing-lease-order', traceId: 'sourcing-lease-order',
+  }, async () => { steps.push('lease-check'); });
+
+  assert.deepEqual(steps, ['upload', 'recommend', 'lease-check', 'publish']);
+});
+
 test('does not publish with a local UI category when recommendation fails', async () => {
   let publishCalled = false;
   const xianyu = {

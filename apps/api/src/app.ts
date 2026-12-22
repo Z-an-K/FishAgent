@@ -77,6 +77,7 @@ import { AccountProxyService } from './account-proxy-service.js';
 import { AccountProxyError, type AccountProxyInput } from './account-proxy-policy.js';
 import { HttpTailscaleGatewayClient, type TailscaleGatewayClient } from './tailscale-gateway-client.js';
 import { MAX_SOURCING_KEYWORD_LENGTH, SourcingService } from './sourcing.js';
+import { SourcingCandidateService } from './sourcing-candidates.js';
 
 export interface AppRuntime {
   config: AppConfig;
@@ -116,6 +117,7 @@ export interface AppRuntime {
   qrLogin: XianyuQrLoginAdapter;
   xianyu: XianyuMtopClient;
   sourcing: SourcingService;
+  sourcingCandidates: SourcingCandidateService;
   xianyuItemDetail: XianyuItemDetailService;
   objectStorage: ObjectStorage;
   xianyuIm: XianyuImService;
@@ -562,6 +564,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     supplier1688: { command: undefined, args: [], timeoutMs: 30_000 },
     supplierPdd: { command: undefined, args: [], timeoutMs: 30_000 },
   });
+  const sourcingCandidates = new SourcingCandidateService(store, sourcing, productPublisher, productAudit);
   const orders = new OrderService(store, xianyu, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
@@ -691,7 +694,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
 
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, accounts, accountProxy, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, sourcing, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
+    config, store, auth, invites, accounts, accountProxy, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, sourcing, sourcingCandidates, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -1015,6 +1018,53 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const limit = ctx.query.limit === undefined ? undefined : Number(ctx.query.limit);
     if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 50)) throw new ServiceError(422, 'VALIDATION_FAILED', 'limit must be an integer between 1 and 50');
     return { statusCode: 200, body: success(ctx, await runtime.sourcing.preview({ keyword, limit })).body };
+  }
+  if (ctx.path === '/api/v1/sourcing/candidates' && ctx.method === 'GET') {
+    if (authContext.admin.role !== 'admin') throw new ServiceError(403, 'FORBIDDEN', 'platform administrator role required for sourcing candidates');
+    const accountId = optionalString(ctx.query.accountId);
+    if (!accountId) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required');
+    const status = optionalString(ctx.query.status) as import('./domain.js').SourcingCandidateWorkflowStatus | undefined;
+    const page = ctx.query.page === undefined ? undefined : Number(ctx.query.page);
+    const pageSize = ctx.query.pageSize === undefined ? undefined : Number(ctx.query.pageSize);
+    if ((page !== undefined && (!Number.isInteger(page) || page < 1)) || (pageSize !== undefined && (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100))) throw new ServiceError(422, 'VALIDATION_FAILED', 'invalid page or pageSize');
+    return { statusCode: 200, body: success(ctx, await runtime.sourcingCandidates.list({ adminId: authContext.admin.id, accountId, workflowStatus: status, page, pageSize })).body };
+  }
+  if (ctx.path === '/api/v1/sourcing/candidates/discover' && ctx.method === 'POST') {
+    if (authContext.admin.role !== 'admin') throw new ServiceError(403, 'FORBIDDEN', 'platform administrator role required for sourcing candidates');
+    const accountId = optionalString(ctx.body.accountId);
+    const keyword = optionalString(ctx.body.keyword);
+    if (!accountId || !keyword) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId and keyword are required');
+    const limit = ctx.body.limit === undefined ? undefined : Number(ctx.body.limit);
+    return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await runtime.sourcingCandidates.discover({ adminId: authContext.admin.id, accountId, keyword, limit, requestId: ctx.requestId, traceId: ctx.traceId })));
+  }
+  const sourcingCandidateMatch = ctx.path.match(/^\/api\/v1\/sourcing\/candidates\/([^/]+)$/);
+  if (sourcingCandidateMatch && ctx.method === 'GET') {
+    if (authContext.admin.role !== 'admin') throw new ServiceError(403, 'FORBIDDEN', 'platform administrator role required for sourcing candidates');
+    return { statusCode: 200, body: success(ctx, await runtime.sourcingCandidates.get(authContext.admin.id, decodeURIComponent(sourcingCandidateMatch[1]))).body };
+  }
+  const sourcingCandidateAction = ctx.path.match(/^\/api\/v1\/sourcing\/candidates\/([^/]+)\/(reject|draft|publish|reconcile)$/);
+  if (sourcingCandidateAction && ctx.method === 'POST') {
+    if (authContext.admin.role !== 'admin') throw new ServiceError(403, 'FORBIDDEN', 'platform administrator role required for sourcing candidates');
+    const candidateId = decodeURIComponent(sourcingCandidateAction[1]);
+    const expectedVersion = parseExpectedProductVersion(ctx);
+    return mutation(runtime, ctx, authContext, undefined, async () => {
+      if (sourcingCandidateAction[2] === 'publish') {
+        const accountId = optionalString(ctx.body.accountId);
+        if (!accountId) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required');
+        const result = await runtime.sourcingCandidates.publish({ adminId: authContext.admin.id, candidateId, expectedCandidateVersion: Number(ctx.body.expectedCandidateVersion), draftProductId: String(ctx.body.draftProductId ?? ''), expectedProductVersion: expectedVersion, publish: { adminId: authContext.admin.id, accountId, title: String(ctx.body.title ?? ''), description: String(ctx.body.description ?? ''), categoryCode: optionalString(ctx.body.categoryCode), priceMinor: parsePublishMinor(ctx.body.priceMinor ?? ctx.body.price), originalPriceMinor: parseOptionalPublishMinor(ctx.body.originalPriceMinor ?? ctx.body.originalPrice), postageMode: parsePublishPostageMode(ctx.body.postageMode), postageMinor: parseOptionalPublishMinor(ctx.body.postageMinor ?? ctx.body.postage), location: parsePublishLocation(ctx.body.location), specOverrides: parsePublishSpecOverrides(ctx.body.specOverrides), images: readPublishImages(ctx.body.images), requestId: ctx.requestId, traceId: ctx.traceId } });
+        return success(ctx, { candidate: result.candidate, product: toProductView(result.product!), itemId: result.external.itemId, itemUrl: result.external.itemUrl, replay: result.external.replay });
+      }
+      if (sourcingCandidateAction[2] === 'reconcile') {
+        const outcome = ctx.body.outcome;
+        if (outcome !== 'confirmed_published' && outcome !== 'confirmed_not_published') throw new ServiceError(422, 'VALIDATION_FAILED', 'outcome is invalid');
+        const result = await runtime.sourcingCandidates.reconcile({ adminId: authContext.admin.id, candidateId, expectedVersion, outcome, itemId: optionalString(ctx.body.itemId), requestId: ctx.requestId, traceId: ctx.traceId });
+        return success(ctx, { candidate: result.candidate, product: toProductView(result.product!) });
+      }
+      const result = sourcingCandidateAction[2] === 'reject'
+        ? await runtime.sourcingCandidates.reject({ adminId: authContext.admin.id, candidateId, expectedVersion, requestId: ctx.requestId, traceId: ctx.traceId })
+        : await runtime.sourcingCandidates.createDraft({ adminId: authContext.admin.id, candidateId, expectedVersion, requestId: ctx.requestId, traceId: ctx.traceId });
+      return sourcingCandidateAction[2] === 'draft' && 'product' in result ? success(ctx, { candidate: result.candidate, product: toProductView(result.product!) }) : success(ctx, result);
+    });
   }
 
   if (ctx.path === '/api/v1/workspace/skills' && ctx.method === 'GET') {

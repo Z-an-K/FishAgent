@@ -16,6 +16,9 @@ import {
   XianyuCliDemandSource,
 } from '../src/sourcing-external.js';
 import { SourcingService } from '../src/sourcing.js';
+import { SourcingCandidateService } from '../src/sourcing-candidates.js';
+import { ServiceError } from '../src/services.js';
+import { PostgresStore } from '../src/store-postgres.js';
 
 test('parses xianyu-cli demand rows with demand metrics and yuan prices', () => {
   const rows = parseXianyuListings({ items: [{ id: 'item-1', title: '不锈钢操作台', price: 199, wants: 33, views: 412, collected: 12, sales: 4, url: 'https://www.goofish.com/item?id=item-1' }] }, '2026-12-22T00:00:00.000Z');
@@ -166,6 +169,21 @@ test('candidate ranking keeps evidence and marks missing data instead of inventi
   const freightReview = buildSourcingCandidates(demand, unpricedFreight)[0];
   assert.equal(freightReview?.estimatedProfitMinor, undefined);
   assert.equal(freightReview?.riskFlags.includes('SUPPLIER_SHIPPING_UNKNOWN'), true);
+  assert.equal(candidate?.selectionReasons.includes('WANT_COUNT_SIGNAL'), true);
+  assert.equal(candidate?.riskFlags.includes('PLATFORM_AND_AFTERSALES_COSTS_EXCLUDED'), true);
+});
+
+test('candidate rank prioritizes Xianyu demand signals and exposes selection cues', () => {
+  const demand = parseXianyuListings({ items: [
+    { id: 'low-demand', title: '不锈钢操作台', price: 399, wants: 0 },
+    { id: 'high-demand', title: '不锈钢操作台', description: '商用批发采购，餐饮后厨采购', price: 199, wants: 50, collected: 12, sales: 4 },
+  ] });
+  const offers = parse1688Offers({ items: [{ offerId: 'matching-offer', title: '不锈钢操作台 厂家直供', price_min: 89.5, shipping_fee: 12 }] });
+  const candidates = buildSourcingCandidates(demand, offers);
+  assert.equal(candidates[0]?.demand.itemId, 'high-demand');
+  assert.ok((candidates[0]?.demandSignalScore ?? 0) > (candidates[1]?.demandSignalScore ?? 0));
+  assert.ok(candidates[0]?.selectionReasons.includes('WANT_COUNT_SIGNAL'));
+  assert.ok(candidates[0]?.selectionReasons.includes('BULK_PURCHASE_INTENT'));
 });
 
 test('Chinese title matching tolerates segmentation whitespace without authorizing writes', () => {
@@ -241,6 +259,239 @@ test('sourcing preview reports provider status and never fabricates unconfigured
   assert.equal(preview.sources.xianyu.status, 'not_configured');
   assert.equal(preview.sources['1688'].status, 'not_configured');
   assert.equal(preview.sources.pdd.status, 'not_configured');
+});
+
+test('sourcing candidates persist account-scoped snapshots and enforce review CAS', async () => {
+  const runtime = createApp(loadConfig({ HOST: '127.0.0.1', PORT: '0', DATABASE_URL: '', REDIS_URL: '', ALLOW_IN_MEMORY: 'true', COOKIE_SECURE: 'false', XIANYU_QR_MODE: 'stub', AGENT_RUNTIME: 'in-process' }));
+  await runtime.listen();
+  try {
+    const bootstrap = await requestJson('http://127.0.0.1:' + (runtime.server.address() as { port: number }).port + '/api/v1/auth/bootstrap', { method: 'POST', headers: { 'content-type': 'application/json', 'Idempotency-Key': 'candidate-bootstrap' }, body: JSON.stringify({ email: 'candidate@example.com', password: 'password-123', displayName: 'Candidate' }) });
+    const adminId = String(bootstrap.body.data.profile.id);
+    const account = await runtime.accounts.create({ adminId, platform: 'xianyu', sellerRef: 'candidate-seller', requestId: 'candidate-account', traceId: 'candidate-account' });
+    const candidateService = new SourcingCandidateService(runtime.store, new SourcingService({ xianyu: { command: undefined, args: [], timeoutMs: 1000 }, supplier1688: { command: undefined, args: [], timeoutMs: 1000 }, supplierPdd: { command: undefined, args: [], timeoutMs: 1000 } }));
+    const demand = parseXianyuListings({ items: [{ id: 'demand-1', title: '玻璃置物架', price: 199 }] })[0]!;
+    const offer = parse1688Offers({ items: [{ offerId: 'offer-1', title: '玻璃置物架 厂家直供', price_min: 89.5, shipping_fee: 12 }] })[0]!;
+    const [saved] = await runtime.store.upsertSourcingCandidates({ adminId, accountId: account.id, keyword: '玻璃置物架', candidates: [{ demand, offer, matchScore: 0.8, demandSignalScore: 73, selectionReasons: ['WANT_COUNT_SIGNAL'], estimatedProfitMinor: 9750, estimatedMargin: 0.49, riskFlags: [], sourceIdentity: 'demand-1:1688:offer-1' }] });
+    assert.ok(saved);
+    const listed = await candidateService.list({ adminId, accountId: account.id });
+    assert.equal(listed.total, 1);
+    assert.equal(listed.items[0]?.demandSignalScore, 73);
+    assert.deepEqual(listed.items[0]?.selectionReasons, ['WANT_COUNT_SIGNAL']);
+    await assert.rejects(() => candidateService.reject({ adminId, candidateId: saved!.id, expectedVersion: 99 }), /VERSION_CONFLICT/u);
+    const rejected = await candidateService.reject({ adminId, candidateId: saved!.id, expectedVersion: saved!.version });
+    assert.equal(rejected.workflowStatus, 'rejected');
+    await assert.rejects(() => runtime.store.listSourcingCandidates(adminId, { accountId: '00000000-0000-4000-8000-000000000000' }), /ACCOUNT_SCOPE_FORBIDDEN/u);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('candidate draft gate rejects unknown and non-positive gross spread', async () => {
+  const runtime = createApp(loadConfig({ HOST: '127.0.0.1', PORT: '0', DATABASE_URL: '', REDIS_URL: '', ALLOW_IN_MEMORY: 'true', COOKIE_SECURE: 'false', XIANYU_QR_MODE: 'stub', AGENT_RUNTIME: 'in-process' }));
+  await runtime.listen();
+  try {
+    const response = await requestJson('http://127.0.0.1:' + (runtime.server.address() as { port: number }).port + '/api/v1/auth/bootstrap', { method: 'POST', headers: { 'content-type': 'application/json', 'Idempotency-Key': 'candidate-profit-bootstrap' }, body: JSON.stringify({ email: 'candidate-profit@example.com', password: 'password-123', displayName: 'Candidate Profit' }) });
+    const adminId = String(response.body.data.profile.id);
+    const account = await runtime.accounts.create({ adminId, platform: 'xianyu', sellerRef: 'candidate-profit-seller', requestId: 'candidate-profit-account', traceId: 'candidate-profit-account' });
+    const demand = parseXianyuListings({ items: [{ id: 'unknown-profit', title: '玻璃置物架', price: 99 }] })[0]!;
+    const offer = parse1688Offers({ items: [{ offerId: 'unknown-offer', title: '玻璃置物架' }] })[0]!;
+    const candidates = await runtime.store.upsertSourcingCandidates({ adminId, accountId: account.id, keyword: '玻璃置物架', candidates: [
+      { demand, offer, matchScore: 1, estimatedProfitMinor: undefined, riskFlags: ['GROSS_SPREAD_UNKNOWN'], sourceIdentity: 'unknown-profit:1688:unknown-offer' },
+      { demand: { ...demand, itemId: 'negative-profit' }, offer: { ...offer, externalId: 'negative-offer' }, matchScore: 1, estimatedProfitMinor: -500, riskFlags: ['NON_POSITIVE_GROSS_SPREAD'], sourceIdentity: 'negative-profit:1688:negative-offer' },
+    ] });
+    const candidateService = new SourcingCandidateService(runtime.store, new SourcingService({ xianyu: { command: undefined, args: [], timeoutMs: 1000 }, supplier1688: { command: undefined, args: [], timeoutMs: 1000 }, supplierPdd: { command: undefined, args: [], timeoutMs: 1000 } }));
+    for (const candidate of candidates) {
+      await assert.rejects(() => candidateService.createDraft({ adminId, candidateId: candidate.id, expectedVersion: candidate.version }), (error: unknown) => error instanceof ServiceError && error.code === 'SOURCING_CANDIDATE_PROFIT_GATE_FAILED');
+    }
+    await assert.rejects(() => candidateService.reject({ adminId, candidateId: 'invalid-id', expectedVersion: 1 }), (error: unknown) => error instanceof ServiceError && error.code === 'VALIDATION_FAILED');
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('PostgreSQL candidate rejection retains active account-scope predicate', async () => {
+  const store = new PostgresStore('postgres://fishagent:test@127.0.0.1:1/fishagent');
+  const queries: string[] = [];
+  const pool = store.pool as unknown as { query: (query: string, parameters?: unknown[]) => Promise<{ rows: unknown[] }> };
+  pool.query = async query => { queries.push(query); return { rows: [] }; };
+  try {
+    const result = await store.rejectSourcingCandidate({ adminId: '00000000-0000-4000-8000-000000000001', candidateId: '00000000-0000-4000-8000-000000000002', expectedVersion: 1 });
+    assert.equal(result, undefined);
+    assert.match(queries[0] ?? '', /exists\s*\(\s*select 1 from auth\.account_scopes/iu);
+    assert.match(queries[0] ?? '', /s\.status='active'/u);
+  } finally {
+    await store.close();
+  }
+});
+
+test('candidate publishing reuses the draft product and blocks uncertain external retries', async () => {
+  const runtime = createApp(loadConfig({ HOST: '127.0.0.1', PORT: '0', DATABASE_URL: '', REDIS_URL: '', ALLOW_IN_MEMORY: 'true', COOKIE_SECURE: 'false', XIANYU_QR_MODE: 'stub', AGENT_RUNTIME: 'in-process' }));
+  await runtime.listen();
+  try {
+    const response = await requestJson('http://127.0.0.1:' + (runtime.server.address() as { port: number }).port + '/api/v1/auth/bootstrap', { method: 'POST', headers: { 'content-type': 'application/json', 'Idempotency-Key': 'candidate-publish-bootstrap' }, body: JSON.stringify({ email: 'candidate-publish@example.com', password: 'password-123', displayName: 'Candidate Publish' }) });
+    const adminId = String(response.body.data.profile.id);
+    const account = await runtime.accounts.create({ adminId, platform: 'xianyu', sellerRef: 'candidate-publish-seller', requestId: 'candidate-publish-account', traceId: 'candidate-publish-account' });
+    const demand = parseXianyuListings({ items: [{ id: 'publish-demand', title: '玻璃置物架', price: 199 }] })[0]!;
+    const offer = parse1688Offers({ items: [{ offerId: 'publish-offer', title: '玻璃置物架', price_min: 89.5, shipping_fee: 12 }] })[0]!;
+    const [candidate] = await runtime.store.upsertSourcingCandidates({ adminId, accountId: account.id, keyword: '玻璃置物架', candidates: [{ demand, offer, matchScore: 1, estimatedProfitMinor: 9750, estimatedMargin: 0.49, riskFlags: [], sourceIdentity: 'publish-demand:1688:publish-offer' }] });
+    const draft = await runtime.store.createProductDraftFromSourcingCandidate({ adminId, candidateId: candidate!.id, expectedVersion: candidate!.version });
+    assert.ok(draft);
+    let calls = 0;
+    const publisher = {
+      validateSourcingPublish() {},
+      async publishExternalForSourcing() { calls += 1; throw new Error('socket closed after publish request'); },
+      async auditSourcingPublished() { assert.fail('unknown publish must not be audited as success'); },
+    } as unknown as import('../src/product-publish.js').ProductPublishService;
+    const service = new SourcingCandidateService(runtime.store, new SourcingService({ xianyu: { command: undefined, args: [], timeoutMs: 1000 }, supplier1688: { command: undefined, args: [], timeoutMs: 1000 }, supplierPdd: { command: undefined, args: [], timeoutMs: 1000 } }), publisher);
+    const publishInput = { adminId, accountId: account.id, title: '玻璃置物架', description: '运营确认过的商品描述', priceMinor: 19900, postageMode: 'free' as const, images: [{ filename: 'confirmed.png', contentType: 'image/png', data: Buffer.from('confirmed operator image') }], requestId: 'candidate-publish-uncertain', traceId: 'candidate-publish-uncertain' };
+    await assert.rejects(() => service.publish({ adminId, candidateId: draft!.candidate.id, expectedCandidateVersion: draft!.candidate.version, draftProductId: draft!.product.id, expectedProductVersion: draft!.product.configVersion, publish: publishInput }), /socket closed/u);
+    const unknown = await runtime.store.getSourcingCandidate(adminId, candidate!.id);
+    const lockedProduct = await runtime.store.getProduct(adminId, draft!.product.id);
+    assert.equal(unknown?.workflowStatus, 'publish_unknown');
+    assert.equal(lockedProduct?.status, 'publishing');
+    await assert.rejects(() => service.publish({ adminId, candidateId: draft!.candidate.id, expectedCandidateVersion: unknown!.version, draftProductId: draft!.product.id, expectedProductVersion: lockedProduct!.configVersion, publish: { ...publishInput, requestId: 'candidate-publish-blind-retry' } }), (error: unknown) => error instanceof ServiceError && error.code === 'SOURCING_CANDIDATE_TRANSITION_INVALID');
+    assert.equal(calls, 1);
+    const reconciled = await service.reconcile({ adminId, candidateId: candidate!.id, expectedVersion: unknown!.version, outcome: 'confirmed_not_published', requestId: 'candidate-reconcile', traceId: 'candidate-reconcile' });
+    assert.equal(reconciled.candidate.workflowStatus, 'draft_created');
+    assert.equal(reconciled.product.status, 'draft');
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('candidate publishing blocks a manually lowered price below known supplier costs', async () => {
+  const runtime = createApp(loadConfig({ HOST: '127.0.0.1', PORT: '0', DATABASE_URL: '', REDIS_URL: '', ALLOW_IN_MEMORY: 'true', COOKIE_SECURE: 'false', XIANYU_QR_MODE: 'stub', AGENT_RUNTIME: 'in-process' }));
+  await runtime.listen();
+  try {
+    const response = await requestJson('http://127.0.0.1:' + (runtime.server.address() as { port: number }).port + '/api/v1/auth/bootstrap', { method: 'POST', headers: { 'content-type': 'application/json', 'Idempotency-Key': 'candidate-lowered-price-bootstrap' }, body: JSON.stringify({ email: 'candidate-lowered-price@example.com', password: 'password-123', displayName: 'Candidate Price Gate' }) });
+    const adminId = String(response.body.data.profile.id);
+    const account = await runtime.accounts.create({ adminId, platform: 'xianyu', sellerRef: 'candidate-lowered-price-seller', requestId: 'candidate-lowered-price-account', traceId: 'candidate-lowered-price-account' });
+    const demand = parseXianyuListings({ items: [{ id: 'lowered-price-demand', title: '玻璃置物架', price: 199 }] })[0]!;
+    const offer = parse1688Offers({ items: [{ offerId: 'lowered-price-offer', title: '玻璃置物架', price_min: 89.5, shipping_fee: 12 }] })[0]!;
+    const [candidate] = await runtime.store.upsertSourcingCandidates({ adminId, accountId: account.id, keyword: '玻璃置物架', candidates: [{ demand, offer, matchScore: 1, estimatedProfitMinor: 9750, estimatedMargin: 0.49, riskFlags: [], sourceIdentity: 'lowered-price-demand:1688:lowered-price-offer' }] });
+    const draft = await runtime.store.createProductDraftFromSourcingCandidate({ adminId, candidateId: candidate!.id, expectedVersion: candidate!.version });
+    assert.ok(draft);
+    let publishCalls = 0;
+    const publisher = {
+      validateSourcingPublish() {},
+      async publishExternalForSourcing() { publishCalls += 1; throw new Error('publisher should not be called below known supplier cost'); },
+    } as unknown as import('../src/product-publish.js').ProductPublishService;
+    const service = new SourcingCandidateService(runtime.store, new SourcingService({ xianyu: { command: undefined, args: [], timeoutMs: 1000 }, supplier1688: { command: undefined, args: [], timeoutMs: 1000 }, supplierPdd: { command: undefined, args: [], timeoutMs: 1000 } }), publisher);
+    await assert.rejects(() => service.publish({ adminId, candidateId: draft!.candidate.id, expectedCandidateVersion: draft!.candidate.version, draftProductId: draft!.product.id, expectedProductVersion: draft!.product.configVersion, publish: { adminId, accountId: account.id, title: '玻璃置物架', description: '测试', priceMinor: 9000, postageMode: 'free', images: [{ filename: 'operator.png', contentType: 'image/png', data: Buffer.from('operator image') }], requestId: 'candidate-lowered-price-request', traceId: 'candidate-lowered-price-request' } }), (error: unknown) => error instanceof ServiceError && error.code === 'SOURCING_CANDIDATE_PROFIT_GATE_FAILED');
+    assert.equal(publishCalls, 0);
+    assert.equal((await runtime.store.getProduct(adminId, draft!.product.id))?.status, 'draft');
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('stale supplier quote blocks publish and rediscovery refreshes an existing draft snapshot', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-22T00:00:00.000Z') });
+  const runtime = createApp(loadConfig({ HOST: '127.0.0.1', PORT: '0', DATABASE_URL: '', REDIS_URL: '', ALLOW_IN_MEMORY: 'true', COOKIE_SECURE: 'false', XIANYU_QR_MODE: 'stub', AGENT_RUNTIME: 'in-process' }));
+  await runtime.listen();
+  try {
+    const response = await requestJson('http://127.0.0.1:' + (runtime.server.address() as { port: number }).port + '/api/v1/auth/bootstrap', { method: 'POST', headers: { 'content-type': 'application/json', 'Idempotency-Key': 'candidate-stale-quote-bootstrap' }, body: JSON.stringify({ email: 'candidate-stale-quote@example.com', password: 'password-123', displayName: 'Candidate Stale Quote' }) });
+    const adminId = String(response.body.data.profile.id);
+    const account = await runtime.accounts.create({ adminId, platform: 'xianyu', sellerRef: 'candidate-stale-quote-seller', requestId: 'candidate-stale-quote-account', traceId: 'candidate-stale-quote-account' });
+    const demand = parseXianyuListings({ items: [{ id: 'stale-quote-demand', title: '玻璃置物架', price: 199 }] })[0]!;
+    const offer = { ...parse1688Offers({ items: [{ offerId: 'stale-quote-offer', title: '玻璃置物架', price_min: 89.5, shipping_fee: 12 }] })[0]!, observedAt: new Date(Date.now() - 16 * 60 * 1_000).toISOString() };
+    const [candidate] = await runtime.store.upsertSourcingCandidates({ adminId, accountId: account.id, keyword: '玻璃置物架', candidates: [{ demand, offer, matchScore: 1, estimatedProfitMinor: 9750, estimatedMargin: 0.49, riskFlags: [], sourceIdentity: 'stale-quote-demand:1688:stale-quote-offer' }] });
+    const draft = await runtime.store.createProductDraftFromSourcingCandidate({ adminId, candidateId: candidate!.id, expectedVersion: candidate!.version });
+    assert.ok(draft);
+    let publishCalls = 0;
+    const publisher = { validateSourcingPublish() {}, async publishExternalForSourcing() { publishCalls += 1; throw new Error('stale quote must not publish'); } } as unknown as import('../src/product-publish.js').ProductPublishService;
+    const service = new SourcingCandidateService(runtime.store, new SourcingService({ xianyu: { command: undefined, args: [], timeoutMs: 1000 }, supplier1688: { command: undefined, args: [], timeoutMs: 1000 }, supplierPdd: { command: undefined, args: [], timeoutMs: 1000 } }), publisher);
+    await assert.rejects(() => service.publish({ adminId, candidateId: draft!.candidate.id, expectedCandidateVersion: draft!.candidate.version, draftProductId: draft!.product.id, expectedProductVersion: draft!.product.configVersion, publish: { adminId, accountId: account.id, title: '玻璃置物架', description: '测试', priceMinor: 19900, postageMode: 'free', images: [{ filename: 'operator.png', contentType: 'image/png', data: Buffer.from('operator image') }], requestId: 'candidate-stale-quote-request', traceId: 'candidate-stale-quote-request' } }), (error: unknown) => error instanceof ServiceError && error.code === 'SOURCING_SUPPLIER_QUOTE_STALE');
+    assert.equal(publishCalls, 0);
+    const freshOffer = { ...offer, priceMinor: 9000, observedAt: new Date().toISOString() };
+    const [refreshed] = await runtime.store.upsertSourcingCandidates({ adminId, accountId: account.id, keyword: '玻璃置物架', candidates: [{ demand, offer: freshOffer, matchScore: 1, estimatedProfitMinor: 10000, estimatedMargin: 0.5, riskFlags: [], sourceIdentity: 'stale-quote-demand:1688:stale-quote-offer' }] });
+    assert.equal(refreshed?.workflowStatus, 'draft_created');
+    assert.equal(refreshed?.draftProductId, draft!.product.id);
+    assert.equal(refreshed?.offer.priceMinor, 9000);
+    assert.ok(refreshed!.version > draft!.candidate.version);
+    let finalPublishCalls = 0;
+    const slowPreparationPublisher = {
+      validateSourcingPublish() {},
+      async publishExternalForSourcing(_input: unknown, ensureSourcingClaimActive?: () => Promise<void>) {
+        context.mock.timers.setTime(Date.now() + 16 * 60 * 1_000);
+        await ensureSourcingClaimActive?.();
+        finalPublishCalls += 1;
+        throw new Error('expired quote must not reach final external publish');
+      },
+    } as unknown as import('../src/product-publish.js').ProductPublishService;
+    const freshService = new SourcingCandidateService(runtime.store, new SourcingService({ xianyu: { command: undefined, args: [], timeoutMs: 1000 }, supplier1688: { command: undefined, args: [], timeoutMs: 1000 }, supplierPdd: { command: undefined, args: [], timeoutMs: 1000 } }), slowPreparationPublisher);
+    await assert.rejects(() => freshService.publish({ adminId, candidateId: refreshed!.id, expectedCandidateVersion: refreshed!.version, draftProductId: draft!.product.id, expectedProductVersion: draft!.product.configVersion, publish: { adminId, accountId: account.id, title: '玻璃置物架', description: '测试', priceMinor: 19900, postageMode: 'free', images: [{ filename: 'operator.png', contentType: 'image/png', data: Buffer.from('operator image') }], requestId: 'candidate-stale-after-prep-request', traceId: 'candidate-stale-after-prep-request' } }), (error: unknown) => error instanceof ServiceError && error.code === 'SOURCING_SUPPLIER_QUOTE_STALE');
+    assert.equal(finalPublishCalls, 0);
+  } finally {
+    await runtime.close();
+    context.mock.timers.reset();
+  }
+});
+
+test('stale publishing lease can be reconciled after a process interruption', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-22T00:00:00.000Z') });
+  const runtime = createApp(loadConfig({ HOST: '127.0.0.1', PORT: '0', DATABASE_URL: '', REDIS_URL: '', ALLOW_IN_MEMORY: 'true', COOKIE_SECURE: 'false', XIANYU_QR_MODE: 'stub', AGENT_RUNTIME: 'in-process' }));
+  await runtime.listen();
+  try {
+    const response = await requestJson('http://127.0.0.1:' + (runtime.server.address() as { port: number }).port + '/api/v1/auth/bootstrap', { method: 'POST', headers: { 'content-type': 'application/json', 'Idempotency-Key': 'candidate-crash-recovery-bootstrap' }, body: JSON.stringify({ email: 'candidate-crash-recovery@example.com', password: 'password-123', displayName: 'Candidate Recovery' }) });
+    const adminId = String(response.body.data.profile.id);
+    const account = await runtime.accounts.create({ adminId, platform: 'xianyu', sellerRef: 'candidate-crash-recovery-seller', requestId: 'candidate-crash-recovery-account', traceId: 'candidate-crash-recovery-account' });
+    const demand = parseXianyuListings({ items: [{ id: 'crash-recovery-demand', title: '玻璃置物架', price: 199 }] })[0]!;
+    const offer = parse1688Offers({ items: [{ offerId: 'crash-recovery-offer', title: '玻璃置物架', price_min: 89.5, shipping_fee: 12 }] })[0]!;
+    const [candidate] = await runtime.store.upsertSourcingCandidates({ adminId, accountId: account.id, keyword: '玻璃置物架', candidates: [{ demand, offer, matchScore: 1, estimatedProfitMinor: 9750, estimatedMargin: 0.49, riskFlags: [], sourceIdentity: 'crash-recovery-demand:1688:crash-recovery-offer' }] });
+    const draft = await runtime.store.createProductDraftFromSourcingCandidate({ adminId, candidateId: candidate!.id, expectedVersion: candidate!.version });
+    assert.ok(draft);
+    const claimed = await runtime.store.claimSourcingCandidatePublish({ adminId, candidateId: candidate!.id, draftProductId: draft!.product.id, expectedCandidateVersion: draft!.candidate.version, expectedProductVersion: draft!.product.configVersion, requestId: 'crash-recovery-request' });
+    assert.equal(claimed?.workflowStatus, 'publishing');
+    assert.ok(claimed?.activePublishLeaseExpiresAt);
+    await assert.rejects(() => runtime.store.reconcileSourcingCandidatePublish({ adminId, candidateId: candidate!.id, expectedVersion: claimed!.version, outcome: 'confirmed_not_published' }), /TRANSITION_INVALID/u);
+    context.mock.timers.setTime(Date.parse(claimed!.activePublishLeaseExpiresAt!) - 60_000);
+    assert.equal(await runtime.store.renewSourcingCandidatePublishLease({ adminId, candidateId: candidate!.id, requestId: 'crash-recovery-request' }), true);
+    const renewedCandidate = await runtime.store.getSourcingCandidate(adminId, candidate!.id);
+    assert.ok(renewedCandidate?.activePublishLeaseExpiresAt);
+    assert.equal(renewedCandidate?.version, claimed?.version);
+    context.mock.timers.setTime(Date.parse(claimed!.activePublishLeaseExpiresAt!) + 1);
+    await assert.rejects(() => runtime.store.reconcileSourcingCandidatePublish({ adminId, candidateId: candidate!.id, expectedVersion: claimed!.version, outcome: 'confirmed_not_published' }), /TRANSITION_INVALID/u);
+    context.mock.timers.setTime(Date.parse(renewedCandidate!.activePublishLeaseExpiresAt!) + 1);
+    const reconciled = await runtime.store.reconcileSourcingCandidatePublish({ adminId, candidateId: candidate!.id, expectedVersion: claimed!.version, outcome: 'confirmed_not_published' });
+    assert.equal(reconciled?.candidate.workflowStatus, 'draft_created');
+    assert.equal(reconciled?.candidate.activePublishLeaseExpiresAt, undefined);
+    assert.equal(reconciled?.product.status, 'draft');
+  } finally {
+    await runtime.close();
+    context.mock.timers.reset();
+  }
+});
+
+test('candidate publish completion links the existing draft for auto-reply and later order matching', async () => {
+  const runtime = createApp(loadConfig({ HOST: '127.0.0.1', PORT: '0', DATABASE_URL: '', REDIS_URL: '', ALLOW_IN_MEMORY: 'true', COOKIE_SECURE: 'false', XIANYU_QR_MODE: 'stub', AGENT_RUNTIME: 'in-process' }));
+  await runtime.listen();
+  try {
+    const response = await requestJson('http://127.0.0.1:' + (runtime.server.address() as { port: number }).port + '/api/v1/auth/bootstrap', { method: 'POST', headers: { 'content-type': 'application/json', 'Idempotency-Key': 'candidate-publish-success-bootstrap' }, body: JSON.stringify({ email: 'candidate-success@example.com', password: 'password-123', displayName: 'Candidate Success' }) });
+    const adminId = String(response.body.data.profile.id);
+    const account = await runtime.accounts.create({ adminId, platform: 'xianyu', sellerRef: 'candidate-success-seller', requestId: 'candidate-success-account', traceId: 'candidate-success-account' });
+    const demand = parseXianyuListings({ items: [{ id: 'success-demand', title: '木制置物架', price: 199 }] })[0]!;
+    const offer = parse1688Offers({ items: [{ offerId: 'success-offer', title: '木制置物架', price_min: 89, shipping_fee: 12 }] })[0]!;
+    const [candidate] = await runtime.store.upsertSourcingCandidates({ adminId, accountId: account.id, keyword: '木制置物架', candidates: [{ demand, offer, matchScore: 1, estimatedProfitMinor: 9800, estimatedMargin: 0.49, riskFlags: [], sourceIdentity: 'success-demand:1688:success-offer' }] });
+    const draft = await runtime.store.createProductDraftFromSourcingCandidate({ adminId, candidateId: candidate!.id, expectedVersion: candidate!.version });
+    assert.ok(draft);
+    const publisher = {
+      validateSourcingPublish() {},
+      async publishExternalForSourcing(_input: unknown, ensureSourcingClaimActive?: () => Promise<void>) { await ensureSourcingClaimActive?.(); return { itemId: 'goofish-success-1', itemUrl: 'https://www.goofish.com/item?id=goofish-success-1', category: { catId: '50023914', catName: '家居', channelCatId: '202036301' }, postageMode: 'free' as const, priceMinor: 19900, title: '木制置物架', description: '已人工核验', imageUrls: ['https://img.example/confirmed.png'], attributes: { publish: { postageMode: 'free', imageUrls: ['https://img.example/confirmed.png'] } }, replay: { source: 'reference-project' as const, steps: [{ api: 'publish', status: 'succeeded' as const }] } }; },
+      async auditSourcingPublished() {},
+    } as unknown as import('../src/product-publish.js').ProductPublishService;
+    const service = new SourcingCandidateService(runtime.store, new SourcingService({ xianyu: { command: undefined, args: [], timeoutMs: 1000 }, supplier1688: { command: undefined, args: [], timeoutMs: 1000 }, supplierPdd: { command: undefined, args: [], timeoutMs: 1000 } }), publisher);
+    const completed = await service.publish({ adminId, candidateId: draft!.candidate.id, expectedCandidateVersion: draft!.candidate.version, draftProductId: draft!.product.id, expectedProductVersion: draft!.product.configVersion, publish: { adminId, accountId: account.id, title: '木制置物架', description: '已人工核验', priceMinor: 19900, postageMode: 'free', images: [{ filename: 'confirmed.png', contentType: 'image/png', data: Buffer.from('operator image') }], requestId: 'candidate-publish-success', traceId: 'candidate-publish-success' } });
+    assert.equal(completed.candidate.workflowStatus, 'published');
+    assert.equal(completed.candidate.activePublishLeaseExpiresAt, undefined);
+    assert.equal(completed.product.id, draft!.product.id);
+    assert.equal(completed.product.externalProductRef, 'goofish-success-1');
+    assert.equal(completed.product.autoReplyEnabled, true);
+    assert.equal((await runtime.store.findProductAutoReplyEnabled(adminId, account.id, 'goofish-success-1')).enabled, true);
+    assert.equal((await runtime.store.listProducts(adminId, { accountId: account.id, status: 'published', page: 1, pageSize: 50 })).total, 1);
+  } finally {
+    await runtime.close();
+  }
 });
 
 test('sourcing preview route requires a session and validates parameters', async () => {
